@@ -9,31 +9,63 @@ dotenv.config();
 
 const Route = require('./routes/route');
 const { Connection } = require('./database/db');
+const {
+    getAllowedOrigins,
+    parseTrustProxy,
+    validateAuthConfig,
+    requireHttpsInProduction,
+    createRequireEngineWssInProduction,
+    createRequireWssInProduction
+} = require('./config/auth');
 
 const app = express();
+let validatedAllowedOrigins = null;
 
-const allowedOrigins = [
-  'http://localhost:3000',
-  'https://vishwas-frontend-whats.netlify.app'
-];
+const applySecurityConfig = () => {
+    const config = validateAuthConfig();
+    app.set('trust proxy', config.trustProxy);
+    validatedAllowedOrigins = config.allowedOrigins;
+    return config;
+};
 
+app.set('trust proxy', parseTrustProxy());
+
+const corsOriginCheck = (origin, callback) => {
+    if (!origin) {
+        return callback(null, false);
+    }
+
+    try {
+        const allowedOrigins = validatedAllowedOrigins || getAllowedOrigins();
+        return callback(null, allowedOrigins.includes(origin));
+    } catch (error) {
+        return callback(error);
+    }
+};
+
+app.use(requireHttpsInProduction);
 app.use(cors({
-  origin: allowedOrigins,
-  credentials: true
+  origin: corsOriginCheck,
+  credentials: true,
+  methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization']
 }));
 app.use(bodyParser.json({ extended: true }));
 app.use(bodyParser.urlencoded({ extended: true }));
 app.use('/', Route);
 
-Connection();
-
 const server = http.createServer(app);
 
 const io = new Server(server, {
     cors: {
-        origin: allowedOrigins,
+        origin: corsOriginCheck,
+        methods: ['GET', 'POST'],
+        credentials: true
     },
 });
+
+io.engine.use(createRequireEngineWssInProduction(app));
+io.use(createRequireWssInProduction(app));
 
 let users = [];
 const incognitoConversations = new Map();
@@ -123,6 +155,23 @@ io.on('connection', (socket) => {
 
 const PORT = process.env.PORT || 8000;
 
-server.listen(PORT, () => {
-    console.log(`HTTP and WebSocket servers are running on port ${PORT}`);
-});
+const startServer = async () => {
+    applySecurityConfig();
+    await Connection();
+
+    return new Promise((resolve) => {
+        server.listen(PORT, () => {
+            console.log(`HTTP and WebSocket servers are running on port ${PORT}`);
+            resolve(server);
+        });
+    });
+};
+
+if (require.main === module) {
+    startServer().catch((error) => {
+        console.error('Failed to start server:', error.message);
+        process.exit(1);
+    });
+}
+
+module.exports = { app, server, io, startServer, applySecurityConfig };

@@ -1,12 +1,16 @@
 const mongoose = require('mongoose')
 
+const PUBLIC_USER_PROJECTION = '_id sub name picture about joinedAt';
+const LEGACY_CLAIM_FIELDS = ['aud', 'azp', 'exp', 'iat', 'iss', 'jti', 'nbf'];
+
+const stripLegacyClaims = (_doc, ret) => {
+    for (const field of LEGACY_CLAIM_FIELDS) {
+        delete ret[field];
+    }
+    return ret;
+};
+
 const userSchema = new mongoose.Schema({
-    aud: {
-        type: String
-    },
-    azp: {
-        type: String
-    },
     email: {
         type: String,
         required: true
@@ -14,9 +18,6 @@ const userSchema = new mongoose.Schema({
     email_verified: {
         type: Boolean,
         default: false
-    },
-    exp: {
-        type: Number
     },
     family_name: {
         type: String,
@@ -26,21 +27,9 @@ const userSchema = new mongoose.Schema({
         type: String,
         default: ''
     },
-    iat: {
-        type: Number
-    },
-    iss: {
-        type: String
-    },
-    jti: {
-        type: String
-    },
     name: {
         type: String,
         required: true
-    },
-    nbf: {
-        type: Number
     },
     picture: {
         type: String,
@@ -60,8 +49,12 @@ const userSchema = new mongoose.Schema({
         default: Date.now,
         immutable: true
     }
+}, {
+    toJSON: { transform: stripLegacyClaims },
+    toObject: { transform: stripLegacyClaims }
 })
 
 const user = mongoose.model('user', userSchema)
+user.PUBLIC_USER_PROJECTION = PUBLIC_USER_PROJECTION;
 
 module.exports = user
