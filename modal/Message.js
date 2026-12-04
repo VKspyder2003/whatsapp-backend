@@ -1,4 +1,22 @@
-const mongoose = require('mongoose')
+const mongoose = require('mongoose');
+
+const AttachmentSchema = new mongoose.Schema({
+    fileId: {
+        type: String
+    },
+    url: {
+        type: String
+    },
+    filename: {
+        type: String
+    },
+    mimeType: {
+        type: String
+    },
+    size: {
+        type: Number
+    }
+}, { _id: false });
 
 const MessageSchema = new mongoose.Schema({
     conversationId: {
@@ -16,6 +34,10 @@ const MessageSchema = new mongoose.Schema({
     type: {
         type: String
     },
+    attachment: {
+        type: AttachmentSchema,
+        default: undefined
+    },
     read: {
         type: Boolean,
         default: false
@@ -23,8 +45,8 @@ const MessageSchema = new mongoose.Schema({
 },
     {
         timestamps: true
-    })
+    });
 
 const message = mongoose.model('Message', MessageSchema);
 
-module.exports = message
+module.exports = message;

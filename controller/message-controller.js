@@ -14,8 +14,11 @@ const newMessage = async (request, response) => {
     const newMessage = new Message(request.body);
     try {
         const savedMessage = await newMessage.save();
+        const conversationPreview = request.body.type === 'file'
+            ? (request.body.text?.trim() || (request.body.attachment?.filename ? `📎 ${request.body.attachment.filename}` : 'Attachment'))
+            : request.body.text;
         await Conversation.findByIdAndUpdate(request.body.conversationId, {
-            message: request.body.text,
+            message: conversationPreview,
             updatedAt: new Date()
         });
         response.status(200).json(savedMessage);

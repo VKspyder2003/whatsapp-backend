@@ -5,7 +5,8 @@ const { newMessage, getMessage, markMessagesRead } = require('../controller/mess
 
 const { uploadImage, getImage } = require('../controller/image-controller.js');
 
-const upload = require('../middleware/upload.js')
+const upload = require('../middleware/upload.js');
+const uploadFileMiddleware = upload.uploadSingleFile || upload.single('file');
 
 const route = express.Router()
 
@@ -21,7 +22,7 @@ route.post('/message/add', newMessage);
 route.get('/message/get/:id', getMessage);
 route.patch('/message/read', markMessagesRead);
 
-route.post('/file/upload', upload.single('file'), uploadImage);
+route.post('/file/upload', uploadFileMiddleware, uploadImage);
 route.get('/file/:filename', getImage);
 
 route.post('/conversation/clear/:id', clearConversation);
