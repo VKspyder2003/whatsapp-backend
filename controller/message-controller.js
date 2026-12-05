@@ -4,6 +4,7 @@ const Conversation = require('../modal/Conversation');
 const ConversationUserState = require('../modal/ConversationUserState');
 const { cleanupUnreferencedGridFsFile } = require('./image-controller');
 const { emitToAuthenticatedUsers } = require('../utils/socket-emitter');
+const { runAtomicConversationWork } = require('../utils/transaction-helper');
 const {
     buildMessageDeletedEventPayload,
     isMessageParticipant,
@@ -16,6 +17,7 @@ const createMessageController = ({
     conversationUserStateModel,
     emitToUsers = emitToAuthenticatedUsers,
     cleanupAttachmentFile = cleanupUnreferencedGridFsFile,
+    runInTransaction = null,
     isDatabaseReady = () => mongoose.connection.readyState === 1
 } = {}) => {
     const effectiveStateModel =
@@ -36,20 +38,47 @@ const createMessageController = ({
         const sanitizedBody = { ...request.body };
         delete sanitizedBody.createdAt;
         delete sanitizedBody.updatedAt;
+
+        const conversationPreview = sanitizedBody.type === 'file'
+            ? (sanitizedBody.text?.trim() || (sanitizedBody.attachment?.filename ? `📎 ${sanitizedBody.attachment.filename}` : 'Attachment'))
+            : sanitizedBody.text;
+
         const created = new messageModel({
             ...sanitizedBody,
             createdAt: now,
             updatedAt: now
         });
+
         try {
-            const savedMessage = await created.save();
-            const conversationPreview = request.body.type === 'file'
-                ? (request.body.text?.trim() || (request.body.attachment?.filename ? `📎 ${request.body.attachment.filename}` : 'Attachment'))
-                : request.body.text;
-            await conversationModel.findByIdAndUpdate(request.body.conversationId, {
-                message: conversationPreview,
-                updatedAt: new Date()
-            });
+            const useRealMongo = messageModel === Message && conversationModel === Conversation;
+            const { result: savedMessage } = await runAtomicConversationWork(
+                {
+                    lockKey: sanitizedBody.conversationId,
+                    useRealMongo,
+                    runInTransaction,
+                    allowNonReplicaFallback: true
+                },
+                async (session) => {
+                    // Advance historyGeneration before/inside transaction so prior mutual-clear acks invalidate safely.
+                    const updatePayload = {
+                        $inc: { historyGeneration: 1 },
+                        $set: {
+                            message: conversationPreview,
+                            updatedAt: now
+                        }
+                    };
+                    if (session) {
+                        await conversationModel.findByIdAndUpdate(
+                            sanitizedBody.conversationId,
+                            updatePayload,
+                            { new: true, session }
+                        );
+                        return created.save({ session });
+                    }
+                    await conversationModel.findByIdAndUpdate(sanitizedBody.conversationId, updatePayload);
+                    return created.save();
+                }
+            );
             response.status(200).json(savedMessage);
         } catch (error) {
             response.status(500).json(error);

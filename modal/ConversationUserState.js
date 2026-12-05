@@ -14,6 +14,10 @@ const ConversationUserStateSchema = new mongoose.Schema(
         clearedAt: {
             type: Date,
             default: null
+        },
+        purgeAckGeneration: {
+            type: Number,
+            default: null
         }
     },
     {
