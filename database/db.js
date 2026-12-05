@@ -35,10 +35,11 @@ const Connection = async () => {
     } catch (error) {
         if (error.message.includes('querySrv')) {
             console.log('Error:', `${error.message}. Try setting DNS_SERVERS=8.8.8.8,1.1.1.1 in .env or changing your system DNS.`);
-            return;
+            throw error;
         }
 
         console.log('Error:', error.message);
+        throw error;
     }
 }
 

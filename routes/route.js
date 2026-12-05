@@ -1,4 +1,5 @@
 const express = require('express')
+const { googleLogin } = require('../controller/auth-controller.js');
 const { addUser, getUser, updateUserStatus } = require('../controller/user-controller.js')
 const { newConversation, getConversation, getUserConversations, clearConversation } = require('../controller/conversation-controller.js');
 const { newMessage, getMessage, markMessagesRead } = require('../controller/message-controller.js');
@@ -9,6 +10,8 @@ const upload = require('../middleware/upload.js');
 const uploadFileMiddleware = upload.uploadSingleFile || upload.single('file');
 
 const route = express.Router()
+
+route.post('/auth/google', googleLogin);
 
 route.post('/add', addUser);
 route.get('/users', getUser);

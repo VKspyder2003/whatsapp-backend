@@ -1,6 +1,9 @@
 const express = require('express');
 
 const DEFAULT_JWT_EXPIRES_IN = '30m';
+const FIXED_JWT_EXPIRES_IN = '30m';
+const JWT_EXPIRATION_SECONDS = 1800;
+const ALLOWED_FIXED_JWT_EXPIRY_ENV_VALUES = new Set(['30m', '1800s', '1800']);
 const DEFAULT_JWT_ISSUER = 'whatsapp-clone-api';
 const DEFAULT_JWT_AUDIENCE = 'whatsapp-clone-client';
 const MIN_JWT_SECRET_LENGTH = 32;
@@ -101,13 +104,23 @@ const parseTrustProxy = (rawValue = process.env.TRUST_PROXY) => {
 
 const getAuthConfig = () => ({
     jwtSecret: process.env.JWT_SECRET || '',
-    jwtExpiresIn: process.env.JWT_EXPIRES_IN || DEFAULT_JWT_EXPIRES_IN,
+    // Enforce fixed 30-minute JWT lifetime regardless of JWT_EXPIRES_IN overrides.
+    jwtExpiresIn: FIXED_JWT_EXPIRES_IN,
     jwtIssuer: process.env.JWT_ISSUER || DEFAULT_JWT_ISSUER,
     jwtAudience: process.env.JWT_AUDIENCE || DEFAULT_JWT_AUDIENCE,
     googleClientId: process.env.GOOGLE_CLIENT_ID || ''
 });
 
 const validateAuthConfig = () => {
+    const rawJwtExpiresIn = process.env.JWT_EXPIRES_IN;
+    if (
+        rawJwtExpiresIn !== undefined &&
+        String(rawJwtExpiresIn).trim() !== '' &&
+        !ALLOWED_FIXED_JWT_EXPIRY_ENV_VALUES.has(String(rawJwtExpiresIn).trim().toLowerCase())
+    ) {
+        throw new Error(`JWT_EXPIRES_IN override is not supported; JWT lifetime is fixed at ${FIXED_JWT_EXPIRES_IN}.`);
+    }
+
     const config = getAuthConfig();
 
     if (!config.jwtSecret || config.jwtSecret.length < MIN_JWT_SECRET_LENGTH) {
@@ -221,6 +234,8 @@ const createRequireWssInProduction = (app) => (socket, next) => {
 
 module.exports = {
     DEFAULT_JWT_EXPIRES_IN,
+    FIXED_JWT_EXPIRES_IN,
+    JWT_EXPIRATION_SECONDS,
     DEFAULT_JWT_ISSUER,
     DEFAULT_JWT_AUDIENCE,
     DEFAULT_DEV_ALLOWED_ORIGINS,

@@ -9,6 +9,7 @@ dotenv.config();
 
 const Route = require('./routes/route');
 const { Connection } = require('./database/db');
+const { createRequireSocketAuth } = require('./middleware/auth');
 const {
     getAllowedOrigins,
     parseTrustProxy,
@@ -67,13 +68,33 @@ const io = new Server(server, {
 
 io.engine.use(createRequireEngineWssInProduction(app));
 io.use(createRequireWssInProduction(app));
+io.use(createRequireSocketAuth());
 
 let users = [];
 const incognitoConversations = new Map();
 
-const addUser = (userData, socketId) => {
-    !users.some(user => user.sub === userData.sub) && users.push({ ...userData, socketId });
-}
+const getSocketAuthenticatedSub = (socket) => {
+    const rawSub = socket?.user?.sub || socket?.data?.user?.sub;
+    return typeof rawSub === 'string' ? rawSub.trim() : '';
+};
+
+const buildSafeSocketUser = (authenticatedSub, userData, socketId) => {
+    const base = userData && typeof userData === 'object' && !Array.isArray(userData)
+        ? { ...userData }
+        : {};
+    delete base.token;
+    delete base.credential;
+    return {
+        ...base,
+        sub: authenticatedSub,
+        socketId
+    };
+};
+
+const addUser = (authenticatedSub, userData, socketId) => {
+    users = users.filter((user) => user.sub !== authenticatedSub);
+    users.push(buildSafeSocketUser(authenticatedSub, userData, socketId));
+};
 
 const removeUser = (socketId) => {
     users = users.filter(user => user.socketId !== socketId);
@@ -98,26 +119,66 @@ const emitToParticipants = (participantIds, event, payload) => {
 }
 
 io.on('connection', (socket) => {
+    const authenticatedSub = getSocketAuthenticatedSub(socket);
+    if (!authenticatedSub) {
+        socket.disconnect(true);
+        return;
+    }
+
     console.log('user connected');
 
     // Connect
     socket.on('addUser', (userData) => {
-        addUser(userData, socket.id);
+        if (userData !== undefined && userData !== null) {
+            if (typeof userData !== 'object' || Array.isArray(userData)) {
+                socket.emit('error', { message: 'Invalid user payload.' });
+                return;
+            }
+            if (
+                userData.sub !== undefined &&
+                userData.sub !== null &&
+                (typeof userData.sub !== 'string' || userData.sub.trim() !== authenticatedSub)
+            ) {
+                socket.emit('error', { message: 'Socket identity mismatch.' });
+                return;
+            }
+        }
+
+        addUser(authenticatedSub, userData, socket.id);
         io.emit('getUsers', users);
     });
 
     // Send message
     socket.on('sendMessage', (data) => {
+        if (!data || typeof data !== 'object' || !data.receiverId) return;
+
+        if (
+            data.senderId !== undefined &&
+            data.senderId !== null &&
+            String(data.senderId).trim() !== authenticatedSub
+        ) {
+            socket.emit('error', { message: 'Sender identity mismatch.' });
+            return;
+        }
+
         const user = getUser(data.receiverId);
-        if (user)
-            io.to(user.socketId).emit('getMessage', data)
-    })
+        if (user) {
+            io.to(user.socketId).emit('getMessage', {
+                ...data,
+                senderId: authenticatedSub
+            });
+        }
+    });
 
-    socket.on('getIncognitoState', ({ senderId, receiverId }) => {
-        if (!senderId || !receiverId) return;
+    socket.on('getIncognitoState', ({ senderId, receiverId } = {}) => {
+        if (!receiverId) return;
+        if (senderId !== undefined && senderId !== null && String(senderId).trim() !== authenticatedSub) {
+            socket.emit('error', { message: 'Socket identity mismatch.' });
+            return;
+        }
 
-        const participants = [senderId, receiverId];
-        const key = getConversationKey(senderId, receiverId);
+        const participants = [authenticatedSub, receiverId];
+        const key = getConversationKey(authenticatedSub, receiverId);
 
         socket.emit('incognitoUpdated', {
             participants,
@@ -126,11 +187,15 @@ io.on('connection', (socket) => {
     });
 
     // Toggle incognito mode for both participants.
-    socket.on('setIncognito', ({ senderId, receiverId, isIncognito }) => {
-        if (!senderId || !receiverId) return;
+    socket.on('setIncognito', ({ senderId, receiverId, isIncognito } = {}) => {
+        if (!receiverId) return;
+        if (senderId !== undefined && senderId !== null && String(senderId).trim() !== authenticatedSub) {
+            socket.emit('error', { message: 'Socket identity mismatch.' });
+            return;
+        }
 
-        const participants = [senderId, receiverId];
-        const key = getConversationKey(senderId, receiverId);
+        const participants = [authenticatedSub, receiverId];
+        const key = getConversationKey(authenticatedSub, receiverId);
         const nextIncognitoState = Boolean(isIncognito);
 
         if (nextIncognitoState) {
@@ -142,7 +207,7 @@ io.on('connection', (socket) => {
         emitToParticipants(participants, 'incognitoUpdated', {
             participants,
             isIncognito: nextIncognitoState,
-            changedBy: senderId
+            changedBy: authenticatedSub
         });
     });
 
