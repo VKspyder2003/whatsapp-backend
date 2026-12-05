@@ -9,7 +9,12 @@ dotenv.config();
 
 const Route = require('./routes/route');
 const { Connection } = require('./database/db');
-const { createRequireSocketAuth } = require('./middleware/auth');
+const { createAuthError, createRequireSocketAuth } = require('./middleware/auth');
+const {
+    emitToAuthenticatedUsers,
+    isSocketExpired,
+    registerSocketServer
+} = require('./utils/socket-emitter');
 const {
     getAllowedOrigins,
     parseTrustProxy,
@@ -69,6 +74,7 @@ const io = new Server(server, {
 io.engine.use(createRequireEngineWssInProduction(app));
 io.use(createRequireWssInProduction(app));
 io.use(createRequireSocketAuth());
+registerSocketServer(io);
 
 let users = [];
 const incognitoConversations = new Map();
@@ -109,23 +115,52 @@ const getConversationKey = (senderId, receiverId) => {
 }
 
 const emitToParticipants = (participantIds, event, payload) => {
-    participantIds.forEach((participantId) => {
-        const user = getUser(participantId);
-
-        if (user?.socketId) {
-            io.to(user.socketId).emit(event, payload);
-        }
-    });
+    emitToAuthenticatedUsers(participantIds, event, payload, { ioInstance: io });
 }
 
 io.on('connection', (socket) => {
     const authenticatedSub = getSocketAuthenticatedSub(socket);
-    if (!authenticatedSub) {
+    if (!authenticatedSub || isSocketExpired(socket)) {
         socket.disconnect(true);
         return;
     }
 
     console.log('user connected');
+
+    const disconnectIfExpired = () => {
+        if (!isSocketExpired(socket)) {
+            return false;
+        }
+        removeUser(socket.id);
+        io.emit('getUsers', users);
+        socket.emit('authExpired', {
+            code: 'AUTH_EXPIRED',
+            message: 'Authentication token has expired.'
+        });
+        socket.disconnect(true);
+        return true;
+    };
+
+    let expiryTimer = null;
+    if (typeof socket.data?.authExpiresAt === 'number') {
+        const remainingMs = Math.max(0, socket.data.authExpiresAt - Date.now());
+        // Timer only fires up to ~24.8d cleanly in Node; 30m fits easily inside setTimeout range.
+        expiryTimer = setTimeout(() => {
+            disconnectIfExpired();
+        }, Math.min(remainingMs, 2147483647));
+        expiryTimer.unref?.();
+    }
+
+    // Re-check JWT expiry before handling any incoming socket event so expired sockets cannot process events.
+    socket.use((_packet, next) => {
+        if (disconnectIfExpired()) {
+            return next(createAuthError('Authentication token has expired.', {
+                statusCode: 401,
+                code: 'AUTH_EXPIRED'
+            }));
+        }
+        return next();
+    });
 
     // Connect
     socket.on('addUser', (userData) => {
@@ -161,13 +196,15 @@ io.on('connection', (socket) => {
             return;
         }
 
-        const user = getUser(data.receiverId);
-        if (user) {
-            io.to(user.socketId).emit('getMessage', {
+        emitToAuthenticatedUsers(
+            [data.receiverId],
+            'getMessage',
+            {
                 ...data,
                 senderId: authenticatedSub
-            });
-        }
+            },
+            { ioInstance: io }
+        );
     });
 
     socket.on('getIncognitoState', ({ senderId, receiverId } = {}) => {
@@ -213,6 +250,10 @@ io.on('connection', (socket) => {
 
     // Disconnect
     socket.on('disconnect', () => {
+        if (expiryTimer) {
+            clearTimeout(expiryTimer);
+            expiryTimer = null;
+        }
         console.log('user disconnected');
         removeUser(socket.id);
         io.emit('getUsers', users);

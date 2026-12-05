@@ -1,6 +1,14 @@
 const crypto = require('crypto');
 const path = require('path');
 const mongoose = require('mongoose');
+const Message = require('../modal/Message');
+const {
+    buildFileReferenceMongoQuery,
+    extractFileIdentifierFromMessage,
+    isMessageDeletedForUser,
+    isMessageParticipant,
+    messageReferencesFile
+} = require('../utils/message-utils');
 const {
     MIME_DEFAULT_EXTENSION,
     getMimeTypeForExtension,
@@ -46,9 +54,86 @@ const getBaseServerUrl = () => {
     return process.env.SERVER_URL || `http://localhost:${process.env.PORT || 8000}`;
 };
 
+const findBucketFileByIdentifier = async (bucket, identifier) => {
+    if (!bucket || !identifier) return null;
+
+    if (mongoose.Types.ObjectId.isValid(identifier)) {
+        const byId = await bucket.find({ _id: new mongoose.Types.ObjectId(identifier) }).toArray();
+        if (byId.length > 0) {
+            return byId[0];
+        }
+    }
+
+    const byFilename = await bucket.find({ filename: identifier }).toArray();
+    return byFilename.length > 0 ? byFilename[0] : null;
+};
+
+const cleanupUnreferencedGridFsFile = async ({
+    attachment,
+    legacyTextUrl = '',
+    getBuckets = getDefaultBuckets,
+    messageModel = Message,
+    isDatabaseReady = () => mongoose.connection.readyState === 1
+} = {}) => {
+    const identifier = extractFileIdentifierFromMessage({
+        attachment,
+        type: legacyTextUrl ? 'file' : undefined,
+        text: legacyTextUrl
+    });
+    if (!identifier) {
+        return { deleted: false, reason: 'no_file_identifier' };
+    }
+
+    if (messageModel === Message && !isDatabaseReady()) {
+        throw new Error('Database service is unavailable for attachment cleanup verification.');
+    }
+
+    const { primaryBucket, legacyBucket } = getBuckets();
+    if (!primaryBucket && !legacyBucket) {
+        return { deleted: false, reason: 'storage_unavailable' };
+    }
+
+    let targetBucket = primaryBucket;
+    let file = await findBucketFileByIdentifier(primaryBucket, identifier);
+
+    if (!file && legacyBucket) {
+        const legacyFile = await findBucketFileByIdentifier(legacyBucket, identifier);
+        if (legacyFile) {
+            targetBucket = legacyBucket;
+            file = legacyFile;
+        }
+    }
+
+    if (!file) {
+        return { deleted: false, reason: 'not_found' };
+    }
+
+    const allIdentifiers = [identifier, String(file._id), file.filename].filter(Boolean);
+    const activeReferences = await messageModel.find(buildFileReferenceMongoQuery(allIdentifiers));
+    const hasRemainingReference = Array.isArray(activeReferences) && activeReferences.some((msg) => (
+        !msg?.isDeletedForEveryone && messageReferencesFile(msg, allIdentifiers)
+    ));
+
+    if (hasRemainingReference) {
+        return {
+            deleted: false,
+            reason: 'shared_reference',
+            fileId: String(file._id)
+        };
+    }
+
+    await targetBucket.delete(file._id);
+    return {
+        deleted: true,
+        fileId: String(file._id)
+    };
+};
+
 const createFileController = ({
     getBuckets = getDefaultBuckets,
-    getServerUrl = getBaseServerUrl
+    getServerUrl = getBaseServerUrl,
+    messageModel = Message,
+    isDatabaseReady = () => mongoose.connection.readyState === 1
 } = {}) => {
     const uploadImage = async (request, response) => {
         try {
@@ -128,12 +213,23 @@ const createFileController = ({
 
     const getImage = async (request, response) => {
         try {
+            const callerSub = typeof request.user?.sub === 'string' ? request.user.sub.trim() : '';
+            if (!callerSub) {
+                return response.status(401).json({ message: 'Authentication required.' });
+            }
+
             const rawIdentifier = typeof request.params?.filename === 'string'
                 ? request.params.filename.trim()
                 : '';
 
             if (!rawIdentifier || rawIdentifier.includes('/') || rawIdentifier.includes('\\') || rawIdentifier.includes('..')) {
                 return response.status(400).json({ message: 'Invalid file identifier.' });
+            }
+
+            if (messageModel === Message && !isDatabaseReady()) {
+                return response.status(503).json({
+                    message: 'Database service is temporarily unavailable.'
+                });
             }
 
             const { primaryBucket: bucket, legacyBucket: fallbackBucket } = getBuckets();
@@ -152,6 +248,38 @@ const createFileController = ({
                     targetBucket = fallbackBucket;
                     file = legacyFile;
                 }
+            }
+
+            const lookupIdentifiers = [
+                rawIdentifier,
+                ...(file ? [String(file._id), file.filename] : [])
+            ].filter(Boolean);
+
+            const refQuery = buildFileReferenceMongoQuery(lookupIdentifiers);
+            // Include globally deleted records too when evaluating whether the requester had access that was revoked.
+            const candidateMessages = await messageModel.find({ $or: refQuery.$or });
+            const referencingMessages = Array.isArray(candidateMessages)
+                ? candidateMessages.filter((msg) => messageReferencesFile(msg, lookupIdentifiers))
+                : [];
+
+            if (!file && referencingMessages.length === 0) {
+                return response.status(404).json({ message: 'File not found.' });
+            }
+
+            const participantMessages = referencingMessages.filter((msg) => isMessageParticipant(msg, callerSub));
+            if (participantMessages.length === 0) {
+                return response.status(403).json({
+                    message: 'Access denied. You are not authorized to access this attachment.'
+                });
+            }
+
+            const activeCallerMessages = participantMessages.filter((msg) => (
+                !msg.isDeletedForEveryone && !isMessageDeletedForUser(msg, callerSub)
+            ));
+            if (activeCallerMessages.length === 0) {
+                return response.status(403).json({
+                    message: 'Access denied. This attachment is no longer available to you.'
+                });
             }
 
             if (!file) {
@@ -203,5 +331,6 @@ module.exports = {
     uploadImage: defaultController.uploadImage,
     getImage: defaultController.getImage,
     createFileController,
+    cleanupUnreferencedGridFsFile,
     GRIDFS_BUCKET_NAME
 };

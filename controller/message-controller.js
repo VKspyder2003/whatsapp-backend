@@ -1,60 +1,289 @@
-const Message = require('../modal/Message')
-const Conversation = require('../modal/Conversation')
+const mongoose = require('mongoose');
+const Message = require('../modal/Message');
+const Conversation = require('../modal/Conversation');
+const { cleanupUnreferencedGridFsFile } = require('./image-controller');
+const { emitToAuthenticatedUsers } = require('../utils/socket-emitter');
+const {
+    buildMessageDeletedEventPayload,
+    isMessageParticipant,
+    sanitizeMessageForUser
+} = require('../utils/message-utils');
 
-const newMessage = async (request, response) => {
-    if (request.body.isIncognito) {
-        response.status(200).json({
-            ...request.body,
-            createdAt: new Date(),
-            updatedAt: new Date()
-        });
-        return;
-    }
-
-    const newMessage = new Message(request.body);
-    try {
-        const savedMessage = await newMessage.save();
-        const conversationPreview = request.body.type === 'file'
-            ? (request.body.text?.trim() || (request.body.attachment?.filename ? `📎 ${request.body.attachment.filename}` : 'Attachment'))
-            : request.body.text;
-        await Conversation.findByIdAndUpdate(request.body.conversationId, {
-            message: conversationPreview,
-            updatedAt: new Date()
-        });
-        response.status(200).json(savedMessage);
-    } catch (error) {
-        response.status(500).json(error);
-    }
-}
-
-const getMessage = async (request, response) => {
-    try {
-        const messages = await Message.find({ conversationId: request.params.id }).sort({ createdAt: 1 });
-        response.status(200).json(messages);
-    } catch (error) {
-        response.status(500).json(error);
-    }
-
-}
-
-const markMessagesRead = async (request, response) => {
-    try {
-        const { conversationId, receiverId } = request.body;
-
-        if (!conversationId || !receiverId) {
-            response.status(400).json({ message: 'conversationId and receiverId are required.' });
+const createMessageController = ({
+    messageModel = Message,
+    conversationModel = Conversation,
+    emitToUsers = emitToAuthenticatedUsers,
+    cleanupAttachmentFile = cleanupUnreferencedGridFsFile,
+    isDatabaseReady = () => mongoose.connection.readyState === 1
+} = {}) => {
+    const newMessage = async (request, response) => {
+        if (request.body.isIncognito) {
+            response.status(200).json({
+                ...request.body,
+                createdAt: new Date(),
+                updatedAt: new Date()
+            });
             return;
         }
 
-        const result = await Message.updateMany(
-            { conversationId, receiverId, read: { $ne: true } },
-            { read: true }
-        );
+        const created = new messageModel(request.body);
+        try {
+            const savedMessage = await created.save();
+            const conversationPreview = request.body.type === 'file'
+                ? (request.body.text?.trim() || (request.body.attachment?.filename ? `📎 ${request.body.attachment.filename}` : 'Attachment'))
+                : request.body.text;
+            await conversationModel.findByIdAndUpdate(request.body.conversationId, {
+                message: conversationPreview,
+                updatedAt: new Date()
+            });
+            response.status(200).json(savedMessage);
+        } catch (error) {
+            response.status(500).json(error);
+        }
+    };
 
-        response.status(200).json({ modifiedCount: result.modifiedCount || 0 });
-    } catch (error) {
-        response.status(500).json(error);
-    }
-}
+    const getMessage = async (request, response) => {
+        try {
+            const callerSub = typeof request.user?.sub === 'string' ? request.user.sub.trim() : '';
+            if (!callerSub) {
+                return response.status(401).json({ message: 'Authentication required.' });
+            }
 
-module.exports = { newMessage, getMessage, markMessagesRead }
+            const conversationId = typeof request.params?.id === 'string' ? request.params.id.trim() : '';
+            if (!conversationId) {
+                return response.status(400).json({ message: 'Conversation id is required.' });
+            }
+
+            if (conversationModel === Conversation && !mongoose.Types.ObjectId.isValid(conversationId)) {
+                return response.status(400).json({ message: 'Invalid conversation id.' });
+            }
+
+            if (messageModel === Message && !isDatabaseReady()) {
+                return response.status(503).json({ message: 'Database service is temporarily unavailable.' });
+            }
+
+            const conversation = await conversationModel.findById(conversationId);
+            if (!conversation) {
+                return response.status(404).json({ message: 'Conversation not found.' });
+            }
+
+            if (!Array.isArray(conversation.members) || !conversation.members.includes(callerSub)) {
+                return response.status(403).json({ message: 'You are not authorized to view these messages.' });
+            }
+
+            const rawMessages = await messageModel.find({ conversationId }).sort({ createdAt: 1 });
+            const sanitized = (Array.isArray(rawMessages) ? rawMessages : [])
+                .filter((msg) => isMessageParticipant(msg, callerSub))
+                .map((msg) => sanitizeMessageForUser(msg, callerSub));
+
+            return response.status(200).json(sanitized);
+        } catch (error) {
+            return response.status(500).json({ message: error?.message || 'Failed to load messages.' });
+        }
+    };
+
+    const markMessagesRead = async (request, response) => {
+        try {
+            const { conversationId, receiverId } = request.body;
+
+            if (!conversationId || !receiverId) {
+                response.status(400).json({ message: 'conversationId and receiverId are required.' });
+                return;
+            }
+
+            const result = await messageModel.updateMany(
+                { conversationId, receiverId, read: { $ne: true } },
+                { read: true }
+            );
+
+            response.status(200).json({ modifiedCount: result.modifiedCount || 0 });
+        } catch (error) {
+            response.status(500).json(error);
+        }
+    };
+
+    const deleteMessageForMe = async (request, response) => {
+        try {
+            const callerSub = typeof request.user?.sub === 'string' ? request.user.sub.trim() : '';
+            if (!callerSub) {
+                return response.status(401).json({ message: 'Authentication required.' });
+            }
+
+            const messageId = typeof request.params?.messageId === 'string'
+                ? request.params.messageId.trim()
+                : '';
+            if (!messageId) {
+                return response.status(400).json({ message: 'Message id is required.' });
+            }
+
+            if (String(messageId).startsWith('local-')) {
+                return response.status(400).json({ message: 'Incognito messages cannot be deleted from message history.' });
+            }
+
+            if (messageModel === Message && !mongoose.Types.ObjectId.isValid(messageId)) {
+                return response.status(400).json({ message: 'Invalid message id.' });
+            }
+
+            if (messageModel === Message && !isDatabaseReady()) {
+                return response.status(503).json({ message: 'Database service is temporarily unavailable.' });
+            }
+
+            const existing = await messageModel.findById(messageId);
+            if (!existing) {
+                return response.status(404).json({ message: 'Message not found.' });
+            }
+
+            if (!isMessageParticipant(existing, callerSub)) {
+                return response.status(403).json({ message: 'You are not authorized to delete this message.' });
+            }
+
+            const alreadyDeletedForCaller = Array.isArray(existing.deletedFor) && existing.deletedFor.includes(callerSub);
+            const updated = alreadyDeletedForCaller
+                ? existing
+                : await messageModel.findOneAndUpdate(
+                    {
+                        _id: existing._id,
+                        $or: [{ senderId: callerSub }, { receiverId: callerSub }]
+                    },
+                    { $addToSet: { deletedFor: callerSub } },
+                    { new: true }
+                );
+
+            if (!updated) {
+                return response.status(404).json({ message: 'Message not found.' });
+            }
+
+            if (!alreadyDeletedForCaller) {
+                emitToUsers(
+                    [callerSub],
+                    'messageDeleted',
+                    buildMessageDeletedEventPayload(updated, { mode: 'deleteForMe', actorSub: callerSub })
+                );
+            }
+
+            return response.status(200).json(sanitizeMessageForUser(updated, callerSub));
+        } catch (error) {
+            return response.status(500).json({ message: error?.message || 'Failed to delete message for me.' });
+        }
+    };
+
+    const deleteMessageForEveryone = async (request, response) => {
+        try {
+            const callerSub = typeof request.user?.sub === 'string' ? request.user.sub.trim() : '';
+            if (!callerSub) {
+                return response.status(401).json({ message: 'Authentication required.' });
+            }
+
+            const messageId = typeof request.params?.messageId === 'string'
+                ? request.params.messageId.trim()
+                : '';
+            if (!messageId) {
+                return response.status(400).json({ message: 'Message id is required.' });
+            }
+
+            if (String(messageId).startsWith('local-')) {
+                return response.status(400).json({ message: 'Incognito messages cannot be deleted from message history.' });
+            }
+
+            if (messageModel === Message && !mongoose.Types.ObjectId.isValid(messageId)) {
+                return response.status(400).json({ message: 'Invalid message id.' });
+            }
+
+            if (messageModel === Message && !isDatabaseReady()) {
+                return response.status(503).json({ message: 'Database service is temporarily unavailable.' });
+            }
+
+            const existing = await messageModel.findById(messageId);
+            if (!existing) {
+                return response.status(404).json({ message: 'Message not found.' });
+            }
+
+            if (!isMessageParticipant(existing, callerSub)) {
+                return response.status(403).json({ message: 'You are not authorized to delete this message.' });
+            }
+
+            // No time restriction whatsoever: only sender identity is enforced.
+            if (existing.senderId !== callerSub) {
+                return response.status(403).json({ message: 'Only the message sender can delete this message for everyone.' });
+            }
+
+            if (existing.isDeletedForEveryone) {
+                return response.status(200).json(sanitizeMessageForUser(existing, callerSub));
+            }
+
+            const previousAttachment = existing.attachment ? { ...existing.attachment } : null;
+            const previousLegacyTextUrl = existing.type === 'file' ? (existing.text || '') : '';
+            const deletedAt = new Date();
+
+            const updated = await messageModel.findOneAndUpdate(
+                {
+                    _id: existing._id,
+                    senderId: callerSub,
+                    isDeletedForEveryone: { $ne: true }
+                },
+                {
+                    $set: {
+                        isDeletedForEveryone: true,
+                        deletedAt,
+                        deletedBy: callerSub,
+                        type: 'text',
+                        text: ''
+                    },
+                    $unset: {
+                        attachment: 1
+                    }
+                },
+                { new: true }
+            );
+
+            if (!updated) {
+                const concurrentDoc = await messageModel.findById(existing._id);
+                if (!concurrentDoc) {
+                    return response.status(404).json({ message: 'Message not found.' });
+                }
+                return response.status(200).json(sanitizeMessageForUser(concurrentDoc, callerSub));
+            }
+
+            if (previousAttachment || previousLegacyTextUrl) {
+                try {
+                    await cleanupAttachmentFile({
+                        attachment: previousAttachment,
+                        legacyTextUrl: previousLegacyTextUrl,
+                        messageModel
+                    });
+                } catch (cleanupError) {
+                    console.error('GridFS cleanup check failed after message deletion:', cleanupError?.message || cleanupError);
+                }
+            }
+
+            emitToUsers(
+                [updated.senderId, updated.receiverId],
+                'messageDeleted',
+                buildMessageDeletedEventPayload(updated, { mode: 'deleteForEveryone', actorSub: callerSub })
+            );
+
+            return response.status(200).json(sanitizeMessageForUser(updated, callerSub));
+        } catch (error) {
+            return response.status(500).json({ message: error?.message || 'Failed to delete message for everyone.' });
+        }
+    };
+
+    return {
+        newMessage,
+        getMessage,
+        markMessagesRead,
+        deleteMessageForMe,
+        deleteMessageForEveryone
+    };
+};
+
+const defaultController = createMessageController();
+
+module.exports = {
+    createMessageController,
+    newMessage: defaultController.newMessage,
+    getMessage: defaultController.getMessage,
+    markMessagesRead: defaultController.markMessagesRead,
+    deleteMessageForMe: defaultController.deleteMessageForMe,
+    deleteMessageForEveryone: defaultController.deleteMessageForEveryone
+};

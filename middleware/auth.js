@@ -1,5 +1,10 @@
 const jwt = require('jsonwebtoken');
-const { FIXED_JWT_EXPIRES_IN, getAuthConfig, MIN_JWT_SECRET_LENGTH } = require('../config/auth');
+const {
+    FIXED_JWT_EXPIRES_IN,
+    JWT_EXPIRATION_SECONDS,
+    getAuthConfig,
+    MIN_JWT_SECRET_LENGTH
+} = require('../config/auth');
 
 const ALLOWED_JWT_ALGORITHMS = ['HS256'];
 
@@ -11,7 +16,7 @@ const createAuthError = (message, { statusCode = 401, code = 'AUTH_INVALID' } = 
     return error;
 };
 
-const verifyApplicationJwt = (token, config) => {
+const verifyApplicationJwtDetails = (token, config) => {
     if (!config?.jwtSecret || config.jwtSecret.length < MIN_JWT_SECRET_LENGTH) {
         throw createAuthError('Authentication service is unavailable.', {
             statusCode: 500,
@@ -35,7 +40,17 @@ const verifyApplicationJwt = (token, config) => {
             });
         }
 
-        return { sub: verifiedSub };
+        const expMs = typeof decoded?.exp === 'number'
+            ? decoded.exp * 1000
+            : Date.now() + JWT_EXPIRATION_SECONDS * 1000;
+        const maxAgeMs = typeof decoded?.iat === 'number'
+            ? (decoded.iat + JWT_EXPIRATION_SECONDS) * 1000
+            : expMs;
+
+        return {
+            sub: verifiedSub,
+            expiresAtMs: Math.min(expMs, maxAgeMs)
+        };
     } catch (error) {
         if (error?.statusCode) {
             throw error;
@@ -51,6 +66,11 @@ const verifyApplicationJwt = (token, config) => {
             code: 'AUTH_INVALID'
         });
     }
+};
+
+const verifyApplicationJwt = (token, config) => {
+    const verified = verifyApplicationJwtDetails(token, config);
+    return { sub: verified.sub };
 };
 
 const createRequireAuth = ({ getConfig = getAuthConfig } = {}) => {
@@ -89,11 +109,13 @@ const createRequireSocketAuth = ({ getConfig = getAuthConfig } = {}) => {
         }
 
         try {
-            const verifiedUser = verifyApplicationJwt(token, getConfig());
+            const verified = verifyApplicationJwtDetails(token, getConfig());
+            const verifiedUser = { sub: verified.sub };
             socket.user = verifiedUser;
             socket.data = {
                 ...(socket.data || {}),
-                user: verifiedUser
+                user: verifiedUser,
+                authExpiresAt: verified.expiresAtMs
             };
             return next();
         } catch (error) {
@@ -107,7 +129,9 @@ const requireSocketAuth = createRequireSocketAuth();
 
 module.exports = {
     ALLOWED_JWT_ALGORITHMS,
+    createAuthError,
     verifyApplicationJwt,
+    verifyApplicationJwtDetails,
     createRequireAuth,
     createRequireSocketAuth,
     requireAuth,

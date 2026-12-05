@@ -7,14 +7,17 @@ const mongoose = require('mongoose');
 
 const { uploadSingleFile } = require('../middleware/upload');
 const { createFileController, GRIDFS_BUCKET_NAME } = require('../controller/image-controller');
+const { messageReferencesFile } = require('../utils/message-utils');
 const Message = require('../modal/Message');
 
 const createInMemoryBucket = (bucketName) => {
-    const files = [];
+    let files = [];
 
     return {
         bucketName,
-        files,
+        get files() {
+            return files;
+        },
         openUploadStream(filename, options = {}) {
             const chunks = [];
             const id = new mongoose.Types.ObjectId();
@@ -63,6 +66,9 @@ const createInMemoryBucket = (bucketName) => {
                 return errStream;
             }
             return Readable.from(found.buffer);
+        },
+        async delete(id) {
+            files = files.filter((file) => String(file._id) !== String(id));
         }
     };
 };
@@ -118,21 +124,41 @@ const SAMPLE_JPEG = Buffer.concat([
 describe('File sharing backend upload, storage, and download lifecycle', () => {
     let primaryBucket;
     let legacyBucket;
+    let messageDocs;
     let server;
     let port;
 
     beforeEach(async () => {
         primaryBucket = createInMemoryBucket(GRIDFS_BUCKET_NAME);
         legacyBucket = createInMemoryBucket('fs');
+        messageDocs = [];
+
+        const mockMessageModel = {
+            async find(query = {}) {
+                const ids = [];
+                for (const clause of (query.$or || [])) {
+                    if (clause['attachment.fileId']) ids.push(clause['attachment.fileId']);
+                }
+                return messageDocs.filter((msg) => (
+                    query.isDeletedForEveryone?.$ne === true
+                        ? !msg.isDeletedForEveryone && (ids.length === 0 || messageReferencesFile(msg, ids))
+                        : (ids.length === 0 || messageReferencesFile(msg, ids))
+                ));
+            }
+        };
 
         const { uploadImage, getImage } = createFileController({
             getBuckets: () => ({ primaryBucket, legacyBucket }),
-            getServerUrl: () => `http://127.0.0.1:${port}`
+            getServerUrl: () => `http://127.0.0.1:${port}`,
+            messageModel: mockMessageModel
         });
 
         const app = express();
         app.post('/file/upload', uploadSingleFile, uploadImage);
-        app.get('/file/:filename', getImage);
+        app.get('/file/:filename', (req, _res, next) => {
+            req.user = { sub: 'alice-sub' };
+            next();
+        }, getImage);
 
         server = http.createServer(app);
         await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -175,7 +201,15 @@ describe('File sharing backend upload, storage, and download lifecycle', () => {
         assert.equal(primaryBucket.files[0].contentType, 'application/pdf');
         assert.equal(primaryBucket.files[0].metadata.originalName, 'InfosysIDcard.pdf');
 
-        // Download from the returned file URL/identifier
+        // Register referencing message in conversation and download from returned URL/identifier
+        messageDocs.push({
+            _id: 'msg-pdf-1',
+            senderId: 'alice-sub',
+            receiverId: 'bob-sub',
+            type: 'file',
+            attachment: uploaded
+        });
+
         const downloadRes = await httpRequest(port, {
             method: 'GET',
             path: `/file/${uploaded.fileId}`
@@ -209,6 +243,13 @@ describe('File sharing backend upload, storage, and download lifecycle', () => {
         });
         assert.equal(uploadRes.statusCode, 200);
         const uploaded = JSON.parse(uploadRes.body.toString('utf8'));
+        messageDocs.push({
+            _id: 'msg-unicode-1',
+            senderId: 'alice-sub',
+            receiverId: 'bob-sub',
+            type: 'file',
+            attachment: uploaded
+        });
 
         const downloadRes = await httpRequest(port, {
             method: 'GET',
@@ -249,6 +290,13 @@ describe('File sharing backend upload, storage, and download lifecycle', () => {
             const uploaded = JSON.parse(uploadRes.body.toString('utf8'));
             assert.equal(uploaded.filename, fixture.name);
             assert.equal(uploaded.mimeType, fixture.expectedMime);
+            messageDocs.push({
+                _id: `msg-${fixture.name}`,
+                senderId: 'alice-sub',
+                receiverId: 'bob-sub',
+                type: 'file',
+                attachment: uploaded
+            });
 
             const downloadRes = await httpRequest(port, {
                 method: 'GET',
@@ -320,6 +368,13 @@ describe('File sharing backend upload, storage, and download lifecycle', () => {
         });
         legacyStream.end(SAMPLE_PNG);
         await new Promise((resolve) => legacyStream.once('finish', resolve));
+        messageDocs.push({
+            _id: 'msg-legacy-1',
+            senderId: 'alice-sub',
+            receiverId: 'bob-sub',
+            type: 'file',
+            text: 'http://127.0.0.1/file/1700000000000-blog-legacy-badge.png'
+        });
 
         const res = await httpRequest(port, {
             method: 'GET',

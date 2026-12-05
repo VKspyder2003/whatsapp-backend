@@ -1,8 +1,15 @@
 const express = require('express')
 const { googleLogin } = require('../controller/auth-controller.js');
+const { requireAuth } = require('../middleware/auth.js');
 const { addUser, getUser, updateUserStatus } = require('../controller/user-controller.js')
 const { newConversation, getConversation, getUserConversations, clearConversation } = require('../controller/conversation-controller.js');
-const { newMessage, getMessage, markMessagesRead } = require('../controller/message-controller.js');
+const {
+    newMessage,
+    getMessage,
+    markMessagesRead,
+    deleteMessageForMe,
+    deleteMessageForEveryone
+} = require('../controller/message-controller.js');
 
 const { uploadImage, getImage } = require('../controller/image-controller.js');
 
@@ -19,14 +26,16 @@ route.patch('/user/status', updateUserStatus);
 
 route.post('/conversation/add', newConversation);
 route.post('/conversation/get', getConversation);
-route.get('/conversations/:userId', getUserConversations);
+route.get('/conversations/:userId', requireAuth, getUserConversations);
 
 route.post('/message/add', newMessage);
-route.get('/message/get/:id', getMessage);
+route.get('/message/get/:id', requireAuth, getMessage);
 route.patch('/message/read', markMessagesRead);
+route.patch('/message/:messageId/delete-for-me', requireAuth, deleteMessageForMe);
+route.patch('/message/:messageId/delete-for-everyone', requireAuth, deleteMessageForEveryone);
 
 route.post('/file/upload', uploadFileMiddleware, uploadImage);
-route.get('/file/:filename', getImage);
+route.get('/file/:filename', requireAuth, getImage);
 
 route.post('/conversation/clear/:id', clearConversation);
 

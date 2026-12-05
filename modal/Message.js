@@ -41,6 +41,22 @@ const MessageSchema = new mongoose.Schema({
     read: {
         type: Boolean,
         default: false
+    },
+    deletedFor: {
+        type: [String],
+        default: []
+    },
+    isDeletedForEveryone: {
+        type: Boolean,
+        default: false
+    },
+    deletedAt: {
+        type: Date,
+        default: null
+    },
+    deletedBy: {
+        type: String,
+        default: null
     }
 },
     {
