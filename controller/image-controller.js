@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const path = require('path');
 const mongoose = require('mongoose');
 const Message = require('../modal/Message');
+const ConversationUserState = require('../modal/ConversationUserState');
 const {
     buildFileReferenceMongoQuery,
     extractFileIdentifierFromMessage,
@@ -133,8 +134,13 @@ const createFileController = ({
     getBuckets = getDefaultBuckets,
     getServerUrl = getBaseServerUrl,
     messageModel = Message,
+    conversationUserStateModel,
     isDatabaseReady = () => mongoose.connection.readyState === 1
 } = {}) => {
+    const effectiveStateModel =
+        conversationUserStateModel !== undefined
+            ? conversationUserStateModel
+            : (messageModel === Message ? ConversationUserState : null);
     const uploadImage = async (request, response) => {
         try {
             if (!request.file) {
@@ -273,9 +279,34 @@ const createFileController = ({
                 });
             }
 
-            const activeCallerMessages = participantMessages.filter((msg) => (
-                !msg.isDeletedForEveryone && !isMessageDeletedForUser(msg, callerSub)
-            ));
+            let clearedAtByConvId = new Map();
+            if (effectiveStateModel) {
+                const userStates = await effectiveStateModel.find({ userSub: callerSub });
+                for (const state of Array.isArray(userStates) ? userStates : []) {
+                    if (state?.conversationId && state?.clearedAt) {
+                        const clearedAtMs = new Date(state.clearedAt).getTime();
+                        if (!Number.isNaN(clearedAtMs)) {
+                            clearedAtByConvId.set(String(state.conversationId), clearedAtMs);
+                        }
+                    }
+                }
+            }
+
+            const activeCallerMessages = participantMessages.filter((msg) => {
+                if (msg.isDeletedForEveryone || isMessageDeletedForUser(msg, callerSub)) {
+                    return false;
+                }
+                const clearedAtMs = msg.conversationId
+                    ? clearedAtByConvId.get(String(msg.conversationId))
+                    : undefined;
+                if (clearedAtMs !== undefined) {
+                    const msgCreatedMs = msg.createdAt ? new Date(msg.createdAt).getTime() : 0;
+                    if (!Number.isFinite(msgCreatedMs) || msgCreatedMs <= clearedAtMs) {
+                        return false;
+                    }
+                }
+                return true;
+            });
             if (activeCallerMessages.length === 0) {
                 return response.status(403).json({
                     message: 'Access denied. This attachment is no longer available to you.'

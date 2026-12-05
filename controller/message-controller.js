@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const Message = require('../modal/Message');
 const Conversation = require('../modal/Conversation');
+const ConversationUserState = require('../modal/ConversationUserState');
 const { cleanupUnreferencedGridFsFile } = require('./image-controller');
 const { emitToAuthenticatedUsers } = require('../utils/socket-emitter');
 const {
@@ -12,10 +13,15 @@ const {
 const createMessageController = ({
     messageModel = Message,
     conversationModel = Conversation,
+    conversationUserStateModel,
     emitToUsers = emitToAuthenticatedUsers,
     cleanupAttachmentFile = cleanupUnreferencedGridFsFile,
     isDatabaseReady = () => mongoose.connection.readyState === 1
 } = {}) => {
+    const effectiveStateModel =
+        conversationUserStateModel !== undefined
+            ? conversationUserStateModel
+            : (messageModel === Message ? ConversationUserState : null);
     const newMessage = async (request, response) => {
         if (request.body.isIncognito) {
             response.status(200).json({
@@ -71,9 +77,34 @@ const createMessageController = ({
                 return response.status(403).json({ message: 'You are not authorized to view these messages.' });
             }
 
-            const rawMessages = await messageModel.find({ conversationId }).sort({ createdAt: 1 });
+            const normalizedConvId = mongoose.Types.ObjectId.isValid(conversationId)
+                ? new mongoose.Types.ObjectId(conversationId)
+                : conversationId;
+            const userState = effectiveStateModel
+                ? await effectiveStateModel.findOne({ conversationId: normalizedConvId, userSub: callerSub })
+                : null;
+            const clearedAt = userState?.clearedAt ? new Date(userState.clearedAt) : null;
+            const clearedAtMs = clearedAt && !Number.isNaN(clearedAt.getTime()) ? clearedAt.getTime() : null;
+
+            const messageFilter = {
+                conversationId,
+                ...(clearedAtMs !== null ? { createdAt: { $gt: clearedAt } } : {})
+            };
+
+            const rawMessages = await messageModel.find(messageFilter).sort({ createdAt: 1 });
             const sanitized = (Array.isArray(rawMessages) ? rawMessages : [])
-                .filter((msg) => isMessageParticipant(msg, callerSub))
+                .filter((msg) => {
+                    if (!isMessageParticipant(msg, callerSub)) {
+                        return false;
+                    }
+                    if (clearedAtMs !== null) {
+                        const createdAtMs = msg?.createdAt ? new Date(msg.createdAt).getTime() : 0;
+                        if (!Number.isFinite(createdAtMs) || createdAtMs <= clearedAtMs) {
+                            return false;
+                        }
+                    }
+                    return true;
+                })
                 .map((msg) => sanitizeMessageForUser(msg, callerSub));
 
             return response.status(200).json(sanitized);

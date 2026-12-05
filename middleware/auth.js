@@ -2,11 +2,17 @@ const jwt = require('jsonwebtoken');
 const {
     FIXED_JWT_EXPIRES_IN,
     JWT_EXPIRATION_SECONDS,
+    getAllowedOrigins,
     getAuthConfig,
     MIN_JWT_SECRET_LENGTH
 } = require('../config/auth');
 
 const ALLOWED_JWT_ALGORITHMS = ['HS256'];
+const SIMPLE_FORM_CONTENT_TYPES = [
+    'application/x-www-form-urlencoded',
+    'multipart/form-data',
+    'text/plain'
+];
 
 const createAuthError = (message, { statusCode = 401, code = 'AUTH_INVALID' } = {}) => {
     const error = new Error(message);
@@ -127,6 +133,75 @@ const createRequireSocketAuth = ({ getConfig = getAuthConfig } = {}) => {
 const requireAuth = createRequireAuth();
 const requireSocketAuth = createRequireSocketAuth();
 
+const createRequireAuthCsrf = ({ getAllowedOriginsList = getAllowedOrigins } = {}) => {
+    return (request, response, next) => {
+        let allowedOrigins;
+        try {
+            allowedOrigins = getAllowedOriginsList();
+        } catch (_error) {
+            return response.status(500).json({ message: 'Origin configuration is invalid.' });
+        }
+
+        const originHeader = typeof request.headers?.origin === 'string'
+            ? request.headers.origin.trim()
+            : '';
+
+        if (originHeader) {
+            if (!allowedOrigins.includes(originHeader)) {
+                return response.status(403).json({
+                    message: 'CSRF validation failed: untrusted request origin.'
+                });
+            }
+        } else {
+            const refererHeader = typeof request.headers?.referer === 'string'
+                ? request.headers.referer.trim()
+                : '';
+            if (!refererHeader) {
+                return response.status(403).json({
+                    message: 'CSRF validation failed: Origin header is required.'
+                });
+            }
+
+            let refererOrigin = '';
+            try {
+                refererOrigin = new URL(refererHeader).origin;
+            } catch (_error) {
+                return response.status(403).json({
+                    message: 'CSRF validation failed: invalid Referer header.'
+                });
+            }
+
+            if (!allowedOrigins.includes(refererOrigin)) {
+                return response.status(403).json({
+                    message: 'CSRF validation failed: untrusted request origin.'
+                });
+            }
+        }
+
+        const contentTypeHeader = typeof request.headers?.['content-type'] === 'string'
+            ? request.headers['content-type'].toLowerCase()
+            : '';
+        if (SIMPLE_FORM_CONTENT_TYPES.some((disallowed) => contentTypeHeader.includes(disallowed))) {
+            return response.status(403).json({
+                message: 'CSRF validation failed: unsupported content type.'
+            });
+        }
+
+        const requestedWith = typeof request.headers?.['x-requested-with'] === 'string'
+            ? request.headers['x-requested-with'].trim().toLowerCase()
+            : '';
+        if (requestedWith !== 'xmlhttprequest') {
+            return response.status(403).json({
+                message: 'CSRF validation failed: missing X-Requested-With header.'
+            });
+        }
+
+        return next();
+    };
+};
+
+const requireAuthCsrf = createRequireAuthCsrf();
+
 module.exports = {
     ALLOWED_JWT_ALGORITHMS,
     createAuthError,
@@ -134,6 +209,8 @@ module.exports = {
     verifyApplicationJwtDetails,
     createRequireAuth,
     createRequireSocketAuth,
+    createRequireAuthCsrf,
     requireAuth,
-    requireSocketAuth
+    requireSocketAuth,
+    requireAuthCsrf
 };

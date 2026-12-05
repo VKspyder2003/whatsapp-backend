@@ -7,6 +7,11 @@ const ALLOWED_FIXED_JWT_EXPIRY_ENV_VALUES = new Set(['30m', '1800s', '1800']);
 const DEFAULT_JWT_ISSUER = 'whatsapp-clone-api';
 const DEFAULT_JWT_AUDIENCE = 'whatsapp-clone-client';
 const MIN_JWT_SECRET_LENGTH = 32;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const DEFAULT_REFRESH_SESSION_TTL_DAYS = 30;
+const DEFAULT_REFRESH_INACTIVITY_DAYS = 14;
+const HOST_REFRESH_COOKIE_NAME = '__Host-refresh_token';
+const DEV_REFRESH_COOKIE_NAME = 'refresh_token';
 
 const DEFAULT_DEV_ALLOWED_ORIGINS = [
     'http://localhost:3000',
@@ -102,14 +107,77 @@ const parseTrustProxy = (rawValue = process.env.TRUST_PROXY) => {
     return candidate;
 };
 
-const getAuthConfig = () => ({
-    jwtSecret: process.env.JWT_SECRET || '',
-    // Enforce fixed 30-minute JWT lifetime regardless of JWT_EXPIRES_IN overrides.
-    jwtExpiresIn: FIXED_JWT_EXPIRES_IN,
-    jwtIssuer: process.env.JWT_ISSUER || DEFAULT_JWT_ISSUER,
-    jwtAudience: process.env.JWT_AUDIENCE || DEFAULT_JWT_AUDIENCE,
-    googleClientId: process.env.GOOGLE_CLIENT_ID || ''
-});
+const parsePositiveDurationMs = ({ rawMs, rawDays, defaultDays, label }) => {
+    if (rawMs !== undefined && String(rawMs).trim() !== '') {
+        const ms = Number(rawMs);
+        if (!Number.isFinite(ms) || ms <= 0) {
+            throw new Error(`${label} must be a positive number.`);
+        }
+        return Math.floor(ms);
+    }
+
+    if (rawDays !== undefined && String(rawDays).trim() !== '') {
+        const days = Number(rawDays);
+        if (!Number.isFinite(days) || days <= 0) {
+            throw new Error(`${label} must be a positive number of days.`);
+        }
+        return Math.floor(days * MS_PER_DAY);
+    }
+
+    return Math.floor(defaultDays * MS_PER_DAY);
+};
+
+const getRefreshSessionPolicy = () => {
+    const refreshSessionTtlMs = parsePositiveDurationMs({
+        rawMs: process.env.REFRESH_SESSION_TTL_MS,
+        rawDays: process.env.REFRESH_SESSION_TTL_DAYS,
+        defaultDays: DEFAULT_REFRESH_SESSION_TTL_DAYS,
+        label: 'REFRESH_SESSION_TTL'
+    });
+
+    const hasExplicitInactivity =
+        (process.env.REFRESH_SESSION_INACTIVITY_MS !== undefined && String(process.env.REFRESH_SESSION_INACTIVITY_MS).trim() !== '') ||
+        (process.env.REFRESH_SESSION_INACTIVITY_DAYS !== undefined && String(process.env.REFRESH_SESSION_INACTIVITY_DAYS).trim() !== '');
+
+    const rawInactivityMs = parsePositiveDurationMs({
+        rawMs: process.env.REFRESH_SESSION_INACTIVITY_MS,
+        rawDays: process.env.REFRESH_SESSION_INACTIVITY_DAYS,
+        defaultDays: DEFAULT_REFRESH_INACTIVITY_DAYS,
+        label: 'REFRESH_SESSION_INACTIVITY'
+    });
+
+    const refreshInactivityTtlMs = hasExplicitInactivity
+        ? rawInactivityMs
+        : Math.min(rawInactivityMs, refreshSessionTtlMs);
+
+    return {
+        refreshSessionTtlMs,
+        refreshInactivityTtlMs
+    };
+};
+
+const getAuthConfig = () => {
+    let refreshSessionTtlMs = DEFAULT_REFRESH_SESSION_TTL_DAYS * MS_PER_DAY;
+    let refreshInactivityTtlMs = DEFAULT_REFRESH_INACTIVITY_DAYS * MS_PER_DAY;
+    try {
+        const policy = getRefreshSessionPolicy();
+        refreshSessionTtlMs = policy.refreshSessionTtlMs;
+        refreshInactivityTtlMs = policy.refreshInactivityTtlMs;
+    } catch (_error) {
+        // Defer throwing until validateAuthConfig() so callers inspecting defaults remain safe.
+    }
+
+    return {
+        jwtSecret: process.env.JWT_SECRET || '',
+        // Enforce fixed 30-minute JWT lifetime regardless of JWT_EXPIRES_IN overrides.
+        jwtExpiresIn: FIXED_JWT_EXPIRES_IN,
+        jwtIssuer: process.env.JWT_ISSUER || DEFAULT_JWT_ISSUER,
+        jwtAudience: process.env.JWT_AUDIENCE || DEFAULT_JWT_AUDIENCE,
+        googleClientId: process.env.GOOGLE_CLIENT_ID || '',
+        refreshSessionTtlMs,
+        refreshInactivityTtlMs
+    };
+};
 
 const validateAuthConfig = () => {
     const rawJwtExpiresIn = process.env.JWT_EXPIRES_IN;
@@ -121,7 +189,11 @@ const validateAuthConfig = () => {
         throw new Error(`JWT_EXPIRES_IN override is not supported; JWT lifetime is fixed at ${FIXED_JWT_EXPIRES_IN}.`);
     }
 
-    const config = getAuthConfig();
+    const refreshPolicy = getRefreshSessionPolicy();
+    const config = {
+        ...getAuthConfig(),
+        ...refreshPolicy
+    };
 
     if (!config.jwtSecret || config.jwtSecret.length < MIN_JWT_SECRET_LENGTH) {
         throw new Error(`JWT_SECRET must be set and at least ${MIN_JWT_SECRET_LENGTH} characters long.`);
@@ -232,6 +304,106 @@ const createRequireWssInProduction = (app) => (socket, next) => {
     return next(new Error('WSS is required in production.'));
 };
 
+const parseCookieHeader = (cookieHeader) => {
+    const cookies = {};
+    if (typeof cookieHeader !== 'string' || !cookieHeader.trim()) {
+        return cookies;
+    }
+
+    const pairs = cookieHeader.split(';');
+    for (const pair of pairs) {
+        const separatorIndex = pair.indexOf('=');
+        if (separatorIndex <= 0) continue;
+        const key = pair.slice(0, separatorIndex).trim();
+        const rawVal = pair.slice(separatorIndex + 1).trim();
+        if (!key) continue;
+        try {
+            cookies[key] = decodeURIComponent(rawVal);
+        } catch (_error) {
+            cookies[key] = rawVal;
+        }
+    }
+
+    return cookies;
+};
+
+const getHostnameWithoutPort = (hostHeader) => {
+    if (typeof hostHeader !== 'string' || !hostHeader.trim()) {
+        return '';
+    }
+    const trimmed = hostHeader.trim().toLowerCase();
+    if (trimmed.startsWith('[')) {
+        const endBracket = trimmed.indexOf(']');
+        return endBracket !== -1 ? trimmed.slice(0, endBracket + 1) : trimmed;
+    }
+    return trimmed.split(':')[0];
+};
+
+const isCrossSiteRequest = (req) => {
+    const originHeader = req?.headers?.origin;
+    const prod = isProduction();
+
+    if (typeof originHeader === 'string' && originHeader.trim()) {
+        try {
+            const originHostname = new URL(originHeader).hostname.toLowerCase();
+            const requestHost = getHostnameWithoutPort(req.get?.('host') || req.headers?.host || '');
+            if (requestHost && originHostname) {
+                return originHostname !== requestHost;
+            }
+        } catch (_error) {
+            return prod;
+        }
+    }
+
+    return prod;
+};
+
+const getRefreshCookieSettings = (req, config = getAuthConfig()) => {
+    const prod = isProduction();
+    const secure = prod || isExpressRequestSecure(req);
+    const maxAge = config?.refreshSessionTtlMs || DEFAULT_REFRESH_SESSION_TTL_DAYS * MS_PER_DAY;
+    const explicitSameSite = typeof process.env.AUTH_COOKIE_SAME_SITE === 'string'
+        ? process.env.AUTH_COOKIE_SAME_SITE.trim().toLowerCase()
+        : '';
+
+    let sameSite;
+    if (explicitSameSite && ['lax', 'strict', 'none'].includes(explicitSameSite)) {
+        if (explicitSameSite === 'none' && !secure) {
+            sameSite = 'lax';
+        } else {
+            sameSite = explicitSameSite;
+        }
+    } else if (secure && isCrossSiteRequest(req)) {
+        sameSite = 'none';
+    } else {
+        sameSite = 'lax';
+    }
+
+    if (secure) {
+        return {
+            cookieName: HOST_REFRESH_COOKIE_NAME,
+            options: {
+                httpOnly: true,
+                secure: true,
+                sameSite,
+                path: '/',
+                maxAge
+            }
+        };
+    }
+
+    return {
+        cookieName: DEV_REFRESH_COOKIE_NAME,
+        options: {
+            httpOnly: true,
+            secure: false,
+            sameSite: 'lax',
+            path: '/auth',
+            maxAge
+        }
+    };
+};
+
 module.exports = {
     DEFAULT_JWT_EXPIRES_IN,
     FIXED_JWT_EXPIRES_IN,
@@ -240,10 +412,17 @@ module.exports = {
     DEFAULT_JWT_AUDIENCE,
     DEFAULT_DEV_ALLOWED_ORIGINS,
     MIN_JWT_SECRET_LENGTH,
+    DEFAULT_REFRESH_SESSION_TTL_DAYS,
+    DEFAULT_REFRESH_INACTIVITY_DAYS,
+    HOST_REFRESH_COOKIE_NAME,
+    DEV_REFRESH_COOKIE_NAME,
     getAllowedOrigins,
     parseTrustProxy,
+    getRefreshSessionPolicy,
     getAuthConfig,
     validateAuthConfig,
+    parseCookieHeader,
+    getRefreshCookieSettings,
     hasConsistentHttpsForwardedChain,
     isExpressRequestSecure,
     requireHttpsInProduction,

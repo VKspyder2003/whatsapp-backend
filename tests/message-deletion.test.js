@@ -762,7 +762,7 @@ describe('Backend Message Deletion, Persistence, Attachment Authorization, and S
         });
 
         try {
-            const shortLivedToken = signUserJwt('expiring-alice', { expiresIn: '1s' });
+            const shortLivedToken = signUserJwt('expiring-alice', { expiresIn: '5s' });
 
             const openRes = await httpJsonRequest(sockPort, {
                 path: '/socket.io/?EIO=4&transport=polling'
@@ -787,9 +787,13 @@ describe('Backend Message Deletion, Persistence, Attachment Authorization, and S
             });
 
             // Wait briefly for connect packet processing, verify socket is registered in io
-            await new Promise((r) => setTimeout(r, 80));
-            const connectedSockets = [...io.sockets.sockets.values()];
-            const targetSocket = connectedSockets.find((s) => s.user?.sub === 'expiring-alice');
+            let targetSocket = null;
+            for (let attempt = 0; attempt < 20; attempt += 1) {
+                const connectedSockets = [...io.sockets.sockets.values()];
+                targetSocket = connectedSockets.find((s) => s.user?.sub === 'expiring-alice') || null;
+                if (targetSocket) break;
+                await new Promise((r) => setTimeout(r, 25));
+            }
             assert.ok(targetSocket, 'Expected expiring-alice socket to connect initially');
 
             // Fast-forward token expiry check on active socket and send an incoming event

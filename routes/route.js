@@ -1,6 +1,6 @@
 const express = require('express')
-const { googleLogin } = require('../controller/auth-controller.js');
-const { requireAuth } = require('../middleware/auth.js');
+const { googleLogin, refreshSession, logout } = require('../controller/auth-controller.js');
+const { requireAuth, requireAuthCsrf } = require('../middleware/auth.js');
 const { addUser, getUser, updateUserStatus } = require('../controller/user-controller.js')
 const { newConversation, getConversation, getUserConversations, clearConversation } = require('../controller/conversation-controller.js');
 const {
@@ -19,6 +19,8 @@ const uploadFileMiddleware = upload.uploadSingleFile || upload.single('file');
 const route = express.Router()
 
 route.post('/auth/google', googleLogin);
+route.post('/auth/refresh', requireAuthCsrf, refreshSession);
+route.post('/auth/logout', requireAuthCsrf, logout);
 
 route.post('/add', addUser);
 route.get('/users', getUser);
@@ -37,6 +39,6 @@ route.patch('/message/:messageId/delete-for-everyone', requireAuth, deleteMessag
 route.post('/file/upload', uploadFileMiddleware, uploadImage);
 route.get('/file/:filename', requireAuth, getImage);
 
-route.post('/conversation/clear/:id', clearConversation);
+route.post('/conversation/clear/:id', requireAuth, clearConversation);
 
 module.exports = route
