@@ -147,6 +147,17 @@ const createInMemoryClearChatModels = ({
             const doc = conversationDocs.find((c) => String(c._id) === String(id));
             return doc ? { ...doc } : null;
         },
+        async findOne(filter = {}) {
+            if (filter.members?.$all) {
+                const required = filter.members.$all;
+                const found = conversationDocs.find((c) =>
+                    required.every((member) => Array.isArray(c.members) && c.members.includes(member))
+                );
+                return found ? { ...found } : null;
+            }
+            const found = conversationDocs.find((c) => matchesFilter(c, filter));
+            return found ? { ...found } : null;
+        },
         find(filter = {}) {
             const matched = conversationDocs.filter((c) => matchesFilter(c, filter)).map((c) => ({ ...c }));
             return {
@@ -261,6 +272,24 @@ const createInMemoryClearChatModels = ({
     messageModel.findById = async (id) => {
         const found = messageDocs.find((m) => String(m._id) === String(id));
         return found ? { ...found } : null;
+    };
+
+    messageModel.findOneAndUpdate = async (filter, update) => {
+        const doc = messageDocs.find((m) => matchesFilter(m, filter));
+        if (!doc) return null;
+        if (update.$addToSet) {
+            for (const [field, val] of Object.entries(update.$addToSet)) {
+                doc[field] = Array.isArray(doc[field]) ? doc[field] : [];
+                if (!doc[field].includes(val)) {
+                    doc[field].push(val);
+                }
+            }
+        }
+        if (update.$set) {
+            Object.assign(doc, update.$set);
+        }
+        doc.updatedAt = new Date();
+        return { ...doc };
     };
 
     return {
@@ -391,10 +420,13 @@ describe('Part A: Per-User Clear Chat History, Sidebar Preview, Unread Isolation
 
         const app = express();
         app.use(express.json());
+        app.post('/conversation/add', requireAuth, convController.newConversation);
+        app.post('/conversation/get', requireAuth, convController.getConversation);
         app.post('/conversation/clear/:id', requireAuth, convController.clearConversation);
         app.get('/conversations/:userId', requireAuth, convController.getUserConversations);
         app.get('/message/get/:id', requireAuth, msgController.getMessage);
         app.post('/message/add', requireAuth, msgController.newMessage);
+        app.patch('/message/:messageId/delete-for-me', requireAuth, msgController.deleteMessageForMe);
         app.get('/file/:filename', requireAuth, fileController.getImage);
 
         server = http.createServer(app);
@@ -479,27 +511,45 @@ describe('Part A: Per-User Clear Chat History, Sidebar Preview, Unread Isolation
         assert.equal(bobFileRes.statusCode, 200);
         assert.equal(bobFileRes.buffer.toString('utf8'), '%PDF-1.4 ok');
 
-        // 4. Sidebar preview for Alice returns lastMessage: null, unreadCount: 0, and strips stale 'How are you'
+        // 4. Active conversations endpoint for Alice omits cleared conversation so reload moves Bob to Start New Chat!
         const aliceConvRes = await httpJsonRequest(port, {
             path: '/conversations/alice-sub',
             token: aliceToken
         });
         assert.equal(aliceConvRes.statusCode, 200);
-        assert.equal(aliceConvRes.json.length, 1);
-        assert.equal(aliceConvRes.json[0].lastMessage, null);
-        assert.equal(aliceConvRes.json[0].unreadCount, 0);
-        assert.equal(aliceConvRes.json[0].conversation.message, '');
+        assert.deepEqual(aliceConvRes.json, []);
         assert.equal(aliceConvRes.body.includes('How are you'), false);
 
-        // Bob's sidebar preview still shows 'How are you'
+        // Bob's sidebar preview remains completely unaffected with original history
         const bobConvRes = await httpJsonRequest(port, {
             path: '/conversations/bob-sub',
             token: bobToken
         });
         assert.equal(bobConvRes.statusCode, 200);
+        assert.equal(bobConvRes.json.length, 1);
         assert.equal(bobConvRes.json[0].lastMessage.text, 'How are you');
 
-        // 5. New message sent strictly after clearedAt appears normally to BOTH users + independent unread
+        // 5. Re-selecting Bob reuses existing conversationId without creating a duplicate Conversation record
+        const addAgainRes = await httpJsonRequest(port, {
+            method: 'POST',
+            path: '/conversation/add',
+            token: aliceToken,
+            body: { senderId: 'alice-sub', receiverId: 'bob-sub' }
+        });
+        assert.equal(addAgainRes.statusCode, 200);
+        assert.equal(addAgainRes.json, 'Conversation already exists');
+        assert.equal(models.stores.conversationDocs.length, 1);
+
+        const getExistingConvRes = await httpJsonRequest(port, {
+            method: 'POST',
+            path: '/conversation/get',
+            token: aliceToken,
+            body: { senderId: 'alice-sub', receiverId: 'bob-sub' }
+        });
+        assert.equal(getExistingConvRes.statusCode, 200);
+        assert.equal(getExistingConvRes.json._id, convId);
+
+        // 6. New message sent strictly after clearedAt appears normally to BOTH users + independent unread + promotes back into Your Chats
         await new Promise((resolve) => setTimeout(resolve, 15));
         const newMsgRes = await httpJsonRequest(port, {
             method: 'POST',
@@ -510,11 +560,11 @@ describe('Part A: Per-User Clear Chat History, Sidebar Preview, Unread Isolation
                 senderId: 'alice-sub',
                 receiverId: 'bob-sub',
                 type: 'text',
-                text: 'Fresh greeting after clear',
-                createdAt: new Date()
+                text: 'Fresh greeting after clear'
             }
         });
         assert.equal(newMsgRes.statusCode, 200);
+        assert.equal(models.stores.conversationDocs.length, 1);
 
         const aliceMsgsAfter = await httpJsonRequest(port, {
             path: `/message/get/${convId}`,
@@ -529,11 +579,12 @@ describe('Part A: Per-User Clear Chat History, Sidebar Preview, Unread Isolation
         });
         assert.equal(bobMsgsAfter.json.length, 3);
 
-        // Unread counts: Bob sent 0 new post-clear messages to Alice -> Alice unread = 0; Alice sent 1 to Bob -> Bob unread = 1
+        // Unread counts & promoted sidebar preview
         const aliceConvAfter = await httpJsonRequest(port, {
             path: '/conversations/alice-sub',
             token: aliceToken
         });
+        assert.equal(aliceConvAfter.json.length, 1);
         assert.equal(aliceConvAfter.json[0].lastMessage.text, 'Fresh greeting after clear');
         assert.equal(aliceConvAfter.json[0].unreadCount, 0);
 
@@ -543,6 +594,21 @@ describe('Part A: Per-User Clear Chat History, Sidebar Preview, Unread Isolation
         });
         assert.equal(bobConvAfter.json[0].lastMessage.text, 'Fresh greeting after clear');
         assert.equal(bobConvAfter.json[0].unreadCount, 1);
+
+        // 7. Delete-for-me on post-clear message preserves visible tombstone summary rather than hiding chat
+        const delForMeRes = await httpJsonRequest(port, {
+            method: 'PATCH',
+            path: `/message/${newMsgRes.json._id}/delete-for-me`,
+            token: aliceToken
+        });
+        assert.equal(delForMeRes.statusCode, 200);
+
+        const aliceConvAfterDeleteForMe = await httpJsonRequest(port, {
+            path: '/conversations/alice-sub',
+            token: aliceToken
+        });
+        assert.equal(aliceConvAfterDeleteForMe.json.length, 1);
+        assert.deepEqual(aliceConvAfterDeleteForMe.json[0].lastMessage.deletedFor, ['alice-sub']);
     });
 
     it('rejects unauthenticated callers and non-participants, handles 404, and safely deduplicates repeated clear calls', async () => {

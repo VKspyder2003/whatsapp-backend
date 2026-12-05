@@ -32,7 +32,15 @@ const createMessageController = ({
             return;
         }
 
-        const created = new messageModel(request.body);
+        const now = new Date();
+        const sanitizedBody = { ...request.body };
+        delete sanitizedBody.createdAt;
+        delete sanitizedBody.updatedAt;
+        const created = new messageModel({
+            ...sanitizedBody,
+            createdAt: now,
+            updatedAt: now
+        });
         try {
             const savedMessage = await created.save();
             const conversationPreview = request.body.type === 'file'

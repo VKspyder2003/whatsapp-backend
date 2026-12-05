@@ -116,11 +116,8 @@ const createConversationController = ({
                 const clearedAtValid = Boolean(clearedAt && !Number.isNaN(clearedAt.getTime()));
                 const postClearFilter = clearedAtValid ? { createdAt: { $gt: clearedAt } } : {};
 
-                const [latestGlobalMessage, latestAnyPostClear, latestVisiblePostClear, unreadCount] = await Promise.all([
-                    messageModel.findOne({ conversationId: convId }).sort({ createdAt: -1 }),
-                    clearedAtValid
-                        ? messageModel.findOne({ conversationId: convId, ...postClearFilter }).sort({ createdAt: -1 })
-                        : Promise.resolve(null),
+                const [latestAnyMessage, latestVisibleMessage, unreadCount] = await Promise.all([
+                    messageModel.findOne({ conversationId: convId, ...postClearFilter }).sort({ createdAt: -1 }),
                     messageModel.findOne({
                         conversationId: convId,
                         ...postClearFilter,
@@ -136,14 +133,10 @@ const createConversationController = ({
                     })
                 ]);
 
-                const effectiveLatestAny = clearedAtValid ? latestAnyPostClear : latestGlobalMessage;
-                const effectiveLatestVisible = clearedAtValid ? latestVisiblePostClear : latestVisiblePostClear;
-                const effectiveLastMessage = effectiveLatestVisible || effectiveLatestAny;
+                const effectiveLastMessage = latestVisibleMessage || latestAnyMessage;
                 const sanitizedLastMessage = effectiveLastMessage
                     ? sanitizeMessageForUser(effectiveLastMessage, callerSub)
                     : null;
-
-                const hasHistoryForConversation = Boolean(latestGlobalMessage || clearedAtValid);
 
                 return {
                     conversation: sanitizeConversationForSummary(conversation, sanitizedLastMessage),
@@ -151,15 +144,13 @@ const createConversationController = ({
                     lastMessage: sanitizedLastMessage,
                     unreadCount: sanitizedLastMessage ? unreadCount : 0,
                     ...(clearedAtValid ? { clearedAt: clearedAt.toISOString() } : {}),
-                    hasHistory: hasHistoryForConversation,
-                    updatedAt: effectiveLatestAny?.createdAt || conversation.updatedAt || (clearedAtValid ? clearedAt : undefined)
+                    updatedAt: latestAnyMessage?.createdAt || conversation.updatedAt
                 };
             }));
 
             return res.status(200).json(
                 conversationSummaries
-                    .filter((item) => item.user && (item.lastMessage || item.hasHistory))
-                    .map(({ hasHistory: _hasHistory, ...summary }) => summary)
+                    .filter((item) => item.user && item.lastMessage)
                     .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))
             );
         } catch (error) {
