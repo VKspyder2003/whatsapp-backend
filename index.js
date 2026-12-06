@@ -15,6 +15,7 @@ const {
     isSocketExpired,
     registerSocketServer
 } = require('./utils/socket-emitter');
+const { createTypingManager } = require('./utils/typing-manager');
 const {
     getAllowedOrigins,
     parseTrustProxy,
@@ -114,6 +115,10 @@ const getConversationKey = (senderId, receiverId) => {
     return [senderId, receiverId].sort().join(':');
 }
 
+const typingManager = createTypingManager({
+    emitToUsers: (targets, event, payload) => emitToAuthenticatedUsers(targets, event, payload, { ioInstance: io })
+});
+
 const emitToParticipants = (participantIds, event, payload) => {
     emitToAuthenticatedUsers(participantIds, event, payload, { ioInstance: io });
 }
@@ -131,6 +136,7 @@ io.on('connection', (socket) => {
         if (!isSocketExpired(socket)) {
             return false;
         }
+        typingManager.handleSocketDisconnect(socket);
         removeUser(socket.id);
         io.emit('getUsers', users);
         socket.emit('authExpired', {
@@ -248,12 +254,15 @@ io.on('connection', (socket) => {
         });
     });
 
+    typingManager.registerSocketHandlers(socket);
+
     // Disconnect
     socket.on('disconnect', () => {
         if (expiryTimer) {
             clearTimeout(expiryTimer);
             expiryTimer = null;
         }
+        typingManager.handleSocketDisconnect(socket);
         console.log('user disconnected');
         removeUser(socket.id);
         io.emit('getUsers', users);
