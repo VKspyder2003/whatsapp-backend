@@ -264,9 +264,11 @@ describe('Backend Real-Time Typing Indicator (Transient State, Auth, Multi-Tab, 
 
     it('rejects typing events from expired JWT sockets on the real Socket.IO server', async () => {
         const origEnv = { ...process.env };
+        process.env.NODE_ENV = 'development';
         process.env.JWT_SECRET = TEST_JWT_SECRET;
         process.env.GOOGLE_CLIENT_ID = TEST_GOOGLE_CLIENT_ID;
         process.env.ALLOWED_ORIGINS = 'http://localhost:3000';
+        process.env.SERVER_URL = 'http://localhost:8000';
 
         const uploadModulePath = require.resolve('../middleware/upload');
         require.cache[uploadModulePath] = {

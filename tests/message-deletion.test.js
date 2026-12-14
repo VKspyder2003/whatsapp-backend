@@ -742,9 +742,12 @@ describe('Backend Message Deletion, Persistence, Attachment Authorization, and S
     });
 
     it('prevents an already-connected socket whose JWT later expires from processing incoming socket events on the real server', async () => {
+        const origEnv = { ...process.env };
+        process.env.NODE_ENV = 'development';
         process.env.JWT_SECRET = TEST_JWT_SECRET;
         process.env.GOOGLE_CLIENT_ID = TEST_GOOGLE_CLIENT_ID;
         process.env.ALLOWED_ORIGINS = 'http://localhost:3000';
+        process.env.SERVER_URL = 'http://localhost:8000';
 
         // Load real Socket.IO server with auth middleware + socket.use expiry guard
         const uploadModulePath = require.resolve('../middleware/upload');
@@ -821,6 +824,7 @@ describe('Backend Message Deletion, Persistence, Attachment Authorization, and S
             assert.equal(targetSocket.connected, false);
         } finally {
             await new Promise((resolve) => socketServer.close(resolve));
+            Object.assign(process.env, origEnv);
         }
     });
 });
