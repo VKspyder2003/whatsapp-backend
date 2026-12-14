@@ -3,11 +3,13 @@ const dotenv = require('dotenv');
 const cors = require('cors');
 const bodyParser = require('body-parser');
 const http = require('http');
+const mongoose = require('mongoose');
 const { Server } = require('socket.io');
 
 dotenv.config();
 
 const Route = require('./routes/route');
+const User = require('./modal/User');
 const { Connection } = require('./database/db');
 const { createAuthError, createRequireSocketAuth } = require('./middleware/auth');
 const {
@@ -16,6 +18,7 @@ const {
     registerSocketServer
 } = require('./utils/socket-emitter');
 const { createTypingManager } = require('./utils/typing-manager');
+const { createRequestLoggerMiddleware, logUserActivity } = require('./utils/logger');
 const {
     getAllowedOrigins,
     parseTrustProxy,
@@ -60,6 +63,7 @@ app.use(cors({
 }));
 app.use(bodyParser.json({ extended: true }));
 app.use(bodyParser.urlencoded({ extended: true }));
+app.use(createRequestLoggerMiddleware());
 app.use('/', Route);
 
 const server = http.createServer(app);
@@ -123,6 +127,18 @@ const emitToParticipants = (participantIds, event, payload) => {
     emitToAuthenticatedUsers(participantIds, event, payload, { ioInstance: io });
 }
 
+const lookupSocketUserEmail = async (sub) => {
+    if (!sub || mongoose.connection.readyState !== 1) {
+        return null;
+    }
+    try {
+        const userDoc = await User.findOne({ sub }).select('email').lean();
+        return userDoc?.email || null;
+    } catch (_error) {
+        return null;
+    }
+};
+
 io.on('connection', (socket) => {
     const authenticatedSub = getSocketAuthenticatedSub(socket);
     if (!authenticatedSub || isSocketExpired(socket)) {
@@ -130,12 +146,31 @@ io.on('connection', (socket) => {
         return;
     }
 
-    console.log('user connected');
+    let socketUserEmail = null;
+    logUserActivity('socket.connected', {
+        userSub: authenticatedSub,
+        socketId: socket.id
+    });
+    lookupSocketUserEmail(authenticatedSub).then((resolvedEmail) => {
+        if (resolvedEmail) {
+            socketUserEmail = resolvedEmail;
+            logUserActivity('socket.user_identified', {
+                userSub: authenticatedSub,
+                email: resolvedEmail,
+                socketId: socket.id
+            });
+        }
+    });
 
     const disconnectIfExpired = () => {
         if (!isSocketExpired(socket)) {
             return false;
         }
+        logUserActivity('socket.auth_expired', {
+            userSub: authenticatedSub,
+            email: socketUserEmail,
+            socketId: socket.id
+        }, 'warn');
         typingManager.handleSocketDisconnect(socket);
         removeUser(socket.id);
         io.emit('getUsers', users);
@@ -180,6 +215,11 @@ io.on('connection', (socket) => {
                 userData.sub !== null &&
                 (typeof userData.sub !== 'string' || userData.sub.trim() !== authenticatedSub)
             ) {
+                logUserActivity('socket.identity_mismatch', {
+                    actorSub: authenticatedSub,
+                    event: 'addUser',
+                    socketId: socket.id
+                }, 'warn');
                 socket.emit('error', { message: 'Socket identity mismatch.' });
                 return;
             }
@@ -198,6 +238,11 @@ io.on('connection', (socket) => {
             data.senderId !== null &&
             String(data.senderId).trim() !== authenticatedSub
         ) {
+            logUserActivity('socket.identity_mismatch', {
+                actorSub: authenticatedSub,
+                event: 'sendMessage',
+                socketId: socket.id
+            }, 'warn');
             socket.emit('error', { message: 'Sender identity mismatch.' });
             return;
         }
@@ -252,18 +297,29 @@ io.on('connection', (socket) => {
             isIncognito: nextIncognitoState,
             changedBy: authenticatedSub
         });
+        logUserActivity('socket.incognito_toggled', {
+            actorSub: authenticatedSub,
+            email: socketUserEmail,
+            partnerSub: receiverId,
+            isIncognito: nextIncognitoState
+        });
     });
 
     typingManager.registerSocketHandlers(socket);
 
     // Disconnect
-    socket.on('disconnect', () => {
+    socket.on('disconnect', (reason) => {
         if (expiryTimer) {
             clearTimeout(expiryTimer);
             expiryTimer = null;
         }
         typingManager.handleSocketDisconnect(socket);
-        console.log('user disconnected');
+        logUserActivity('socket.disconnected', {
+            userSub: authenticatedSub,
+            email: socketUserEmail,
+            socketId: socket.id,
+            reason: reason || 'unknown'
+        });
         removeUser(socket.id);
         io.emit('getUsers', users);
     });

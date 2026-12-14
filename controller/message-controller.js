@@ -5,6 +5,7 @@ const ConversationUserState = require('../modal/ConversationUserState');
 const { cleanupUnreferencedGridFsFile } = require('./image-controller');
 const { emitToAuthenticatedUsers } = require('../utils/socket-emitter');
 const { runAtomicConversationWork } = require('../utils/transaction-helper');
+const { logUserActivity } = require('../utils/logger');
 const {
     buildMessageDeletedEventPayload,
     isMessageParticipant,
@@ -26,6 +27,12 @@ const createMessageController = ({
             : (messageModel === Message ? ConversationUserState : null);
     const newMessage = async (request, response) => {
         if (request.body.isIncognito) {
+            logUserActivity('message.incognito', {
+                conversationId: request.body.conversationId || null,
+                senderId: request.body.senderId || null,
+                receiverId: request.body.receiverId || null,
+                type: request.body.type || 'text'
+            });
             response.status(200).json({
                 ...request.body,
                 createdAt: new Date(),
@@ -80,6 +87,13 @@ const createMessageController = ({
                 }
             );
             response.status(200).json(savedMessage);
+            logUserActivity('message.sent', {
+                messageId: savedMessage?._id ? String(savedMessage._id) : null,
+                conversationId: savedMessage?.conversationId || sanitizedBody.conversationId || null,
+                senderId: savedMessage?.senderId || sanitizedBody.senderId || null,
+                receiverId: savedMessage?.receiverId || sanitizedBody.receiverId || null,
+                type: savedMessage?.type || 'text'
+            });
         } catch (error) {
             response.status(500).json(error);
         }
@@ -202,6 +216,12 @@ const createMessageController = ({
             }
 
             if (!isMessageParticipant(existing, callerSub)) {
+                logUserActivity('message.delete_denied', {
+                    actorSub: callerSub,
+                    messageId: String(existing._id),
+                    mode: 'deleteForMe',
+                    reason: 'not_participant'
+                }, 'warn');
                 return response.status(403).json({ message: 'You are not authorized to delete this message.' });
             }
 
@@ -227,6 +247,11 @@ const createMessageController = ({
                     'messageDeleted',
                     buildMessageDeletedEventPayload(updated, { mode: 'deleteForMe', actorSub: callerSub })
                 );
+                logUserActivity('message.deleted_for_me', {
+                    actorSub: callerSub,
+                    messageId: String(updated._id),
+                    conversationId: updated.conversationId
+                });
             }
 
             return response.status(200).json(sanitizeMessageForUser(updated, callerSub));
@@ -267,11 +292,23 @@ const createMessageController = ({
             }
 
             if (!isMessageParticipant(existing, callerSub)) {
+                logUserActivity('message.delete_denied', {
+                    actorSub: callerSub,
+                    messageId: String(existing._id),
+                    mode: 'deleteForEveryone',
+                    reason: 'not_participant'
+                }, 'warn');
                 return response.status(403).json({ message: 'You are not authorized to delete this message.' });
             }
 
             // No time restriction whatsoever: only sender identity is enforced.
             if (existing.senderId !== callerSub) {
+                logUserActivity('message.delete_denied', {
+                    actorSub: callerSub,
+                    messageId: String(existing._id),
+                    mode: 'deleteForEveryone',
+                    reason: 'not_sender'
+                }, 'warn');
                 return response.status(403).json({ message: 'Only the message sender can delete this message for everyone.' });
             }
 
@@ -329,6 +366,13 @@ const createMessageController = ({
                 'messageDeleted',
                 buildMessageDeletedEventPayload(updated, { mode: 'deleteForEveryone', actorSub: callerSub })
             );
+
+            logUserActivity('message.deleted_for_everyone', {
+                actorSub: callerSub,
+                messageId: String(updated._id),
+                conversationId: updated.conversationId,
+                hadAttachment: Boolean(previousAttachment || previousLegacyTextUrl)
+            });
 
             return response.status(200).json(sanitizeMessageForUser(updated, callerSub));
         } catch (error) {

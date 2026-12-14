@@ -20,6 +20,7 @@ const {
     buildContentDispositionHeader,
     resolveLegacyFilename
 } = require('../utils/file-validation');
+const { logUserActivity } = require('../utils/logger');
 
 const GRIDFS_BUCKET_NAME = 'photos';
 const LEGACY_GRIDFS_BUCKET_NAME = 'fs';
@@ -152,11 +153,20 @@ const createFileController = ({
                 request.file.mimetype
             );
             if (!typeCheck.valid) {
+                logUserActivity('file.upload_rejected', {
+                    userSub: request.user?.sub || null,
+                    reason: 'invalid_type_or_extension'
+                }, 'warn');
                 return response.status(400).json({ message: typeCheck.message });
             }
 
             const magicCheck = validateFileMagicBytes(request.file.buffer, typeCheck.mimeType);
             if (!magicCheck.valid) {
+                logUserActivity('file.upload_rejected', {
+                    userSub: request.user?.sub || null,
+                    reason: 'invalid_magic_bytes',
+                    mimeType: typeCheck.mimeType
+                }, 'warn');
                 return response.status(400).json({ message: magicCheck.message });
             }
 
@@ -188,6 +198,13 @@ const createFileController = ({
 
             const fileIdString = String(fileId);
             const fileUrl = `${getServerUrl()}/file/${fileIdString}`;
+
+            logUserActivity('file.uploaded', {
+                userSub: request.user?.sub || null,
+                fileId: fileIdString,
+                mimeType: typeCheck.mimeType,
+                size: request.file.size
+            });
 
             return response.status(200).json({
                 fileId: fileIdString,
@@ -274,6 +291,11 @@ const createFileController = ({
 
             const participantMessages = referencingMessages.filter((msg) => isMessageParticipant(msg, callerSub));
             if (participantMessages.length === 0) {
+                logUserActivity('file.access_denied', {
+                    userSub: callerSub,
+                    fileIdentifier: rawIdentifier,
+                    reason: 'not_participant'
+                }, 'warn');
                 return response.status(403).json({
                     message: 'Access denied. You are not authorized to access this attachment.'
                 });
@@ -308,6 +330,11 @@ const createFileController = ({
                 return true;
             });
             if (activeCallerMessages.length === 0) {
+                logUserActivity('file.access_denied', {
+                    userSub: callerSub,
+                    fileIdentifier: rawIdentifier,
+                    reason: 'deleted_or_cleared'
+                }, 'warn');
                 return response.status(403).json({
                     message: 'Access denied. This attachment is no longer available to you.'
                 });
@@ -345,6 +372,13 @@ const createFileController = ({
                 } else {
                     response.destroy(streamError);
                 }
+            });
+
+            logUserActivity('file.downloaded', {
+                userSub: callerSub,
+                fileId: String(file._id),
+                mimeType: resolvedMime,
+                size: file.length
             });
 
             return readStream.pipe(response);

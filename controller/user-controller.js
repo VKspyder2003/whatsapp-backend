@@ -1,4 +1,5 @@
-const User = require('../modal/User.js')
+const User = require('../modal/User.js');
+const { logUserActivity } = require('../utils/logger');
 
 const getNormalizedUser = (data) => ({
     aud: data.aud,
@@ -39,11 +40,13 @@ const addUser = async (req, res) => {
             );
 
             res.status(200).json(updatedUser);
+            logUserActivity('user.legacy_add', { userSub: updatedUser.sub, email: updatedUser.email, updated: true });
             return;
         }
 
         const newUser = new User(userData);
         await newUser.save();
+        logUserActivity('user.legacy_add', { userSub: newUser.sub, email: newUser.email, updated: false });
         res.status(200).json(newUser);
     } catch (error) {
         res.status(500).json({ message: error.message || 'Unable to add user.' });
@@ -53,6 +56,11 @@ const addUser = async (req, res) => {
 const getUser = async (req, res) => {
     try {
         const user = await User.find({}).sort({ joinedAt: -1 });
+        logUserActivity('user.status.updated', {
+            userSub: user.sub,
+            email: user.email || null,
+            aboutLength: statusMessage.length
+        });
         res.status(200).json(user);
     } catch (error) {
         res.status(500).json(error);
@@ -80,6 +88,11 @@ const updateUserStatus = async (req, res) => {
             return;
         }
 
+        logUserActivity('user.status.updated', {
+            userSub: user.sub,
+            email: user.email || null,
+            aboutLength: statusMessage.length
+        });
         res.status(200).json(user);
     } catch (error) {
         res.status(500).json(error);

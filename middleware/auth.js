@@ -1,4 +1,5 @@
 const jwt = require('jsonwebtoken');
+const { logUserActivity } = require('../utils/logger');
 const {
     FIXED_JWT_EXPIRES_IN,
     JWT_EXPIRATION_SECONDS,
@@ -81,13 +82,16 @@ const verifyApplicationJwt = (token, config) => {
 
 const createRequireAuth = ({ getConfig = getAuthConfig } = {}) => {
     return (request, response, next) => {
+        const cleanPath = (typeof request.originalUrl === 'string' ? request.originalUrl : request.url || '').split('?')[0];
         const authHeader = request.headers?.authorization;
         if (typeof authHeader !== 'string' || !authHeader.trim()) {
+            logUserActivity('auth.bearer.rejected', { path: cleanPath, reason: 'missing_header' }, 'warn');
             return response.status(401).json({ message: 'Authentication required.' });
         }
 
         const parts = authHeader.trim().split(/\s+/);
         if (parts.length !== 2 || parts[0] !== 'Bearer' || !parts[1]) {
+            logUserActivity('auth.bearer.rejected', { path: cleanPath, reason: 'invalid_header_format' }, 'warn');
             return response.status(401).json({ message: 'Invalid authorization header format.' });
         }
 
@@ -95,6 +99,11 @@ const createRequireAuth = ({ getConfig = getAuthConfig } = {}) => {
             request.user = verifyApplicationJwt(parts[1], getConfig());
             return next();
         } catch (error) {
+            logUserActivity('auth.bearer.rejected', {
+                path: cleanPath,
+                code: error?.code || 'AUTH_INVALID',
+                reason: error?.message || 'invalid_token'
+            }, 'warn');
             return response.status(error?.statusCode || 401).json({
                 message: error?.message || 'Invalid authentication token.'
             });
@@ -108,6 +117,7 @@ const createRequireSocketAuth = ({ getConfig = getAuthConfig } = {}) => {
         const token = typeof rawToken === 'string' ? rawToken.trim() : '';
 
         if (!token) {
+            logUserActivity('socket.auth.rejected', { code: 'AUTH_REQUIRED', reason: 'missing_token' }, 'warn');
             return next(createAuthError('Authentication required.', {
                 statusCode: 401,
                 code: 'AUTH_REQUIRED'
@@ -125,6 +135,10 @@ const createRequireSocketAuth = ({ getConfig = getAuthConfig } = {}) => {
             };
             return next();
         } catch (error) {
+            logUserActivity('socket.auth.rejected', {
+                code: error?.code || 'AUTH_INVALID',
+                reason: error?.message || 'invalid_token'
+            }, 'warn');
             return next(error);
         }
     };

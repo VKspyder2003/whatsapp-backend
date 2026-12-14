@@ -5,6 +5,7 @@ const mongoose = require('mongoose');
 
 const User = require('../modal/User');
 const RefreshSession = require('../modal/RefreshSession');
+const { logUserActivity } = require('../utils/logger');
 const {
     DEV_REFRESH_COOKIE_NAME,
     FIXED_JWT_EXPIRES_IN,
@@ -404,6 +405,7 @@ const createAuthController = ({
             const credential = typeof rawCredential === 'string' ? rawCredential.trim() : '';
 
             if (!credential) {
+                logUserActivity('auth.login.failed', { statusCode: 400, reason: 'missing_credential', ip: request.ip || null }, 'warn');
                 return response.status(400).json({
                     message: 'Google credential token is required.'
                 });
@@ -411,6 +413,7 @@ const createAuthController = ({
 
             const config = getConfig();
             if (!config.googleClientId || !config.jwtSecret || config.jwtSecret.length < MIN_JWT_SECRET_LENGTH) {
+                logUserActivity('auth.login.failed', { statusCode: 500, reason: 'auth_not_configured' }, 'error');
                 return response.status(500).json({
                     message: 'Authentication service is not configured.'
                 });
@@ -424,6 +427,7 @@ const createAuthController = ({
             });
 
             if (isUsingRealMongo() && !isDatabaseReady()) {
+                logUserActivity('auth.login.failed', { statusCode: 503, reason: 'database_unavailable' }, 'error');
                 return response.status(503).json({
                     message: 'Database service is temporarily unavailable.'
                 });
@@ -450,6 +454,14 @@ const createAuthController = ({
             const token = issueApplicationJwt(userDoc.sub, config);
             const expiresAt = computeJwtExpiresAtIso(token);
 
+            logUserActivity('auth.login.success', {
+                userSub: userDoc.sub,
+                email: userDoc.email,
+                userId: userDoc._id ? String(userDoc._id) : null,
+                sessionFamilyId,
+                ip: request.ip || null
+            });
+
             return response.status(200).json({
                 token,
                 user: serializeAuthenticatedUser(userDoc),
@@ -457,11 +469,21 @@ const createAuthController = ({
             });
         } catch (error) {
             if (error?.statusCode) {
+                logUserActivity('auth.login.failed', {
+                    statusCode: error.statusCode,
+                    reason: error.message,
+                    ip: request.ip || null
+                }, error.statusCode >= 500 ? 'error' : 'warn');
                 return response.status(error.statusCode).json({
                     message: error.message
                 });
             }
 
+            logUserActivity('auth.login.failed', {
+                statusCode: 500,
+                reason: error?.message || 'unexpected_error',
+                ip: request.ip || null
+            }, 'error');
             return response.status(500).json({
                 message: 'Unable to complete authentication.'
             });
@@ -504,7 +526,9 @@ const createAuthController = ({
             const nowMs = now.getTime();
 
             if (existing.revokedAt) {
+                let replayDetected = false;
                 if (existing.revocationReason === 'rotated' || existing.replacedBy) {
+                    replayDetected = true;
                     await effectiveRefreshModel.updateMany(
                         { sessionFamilyId: existing.sessionFamilyId, revokedAt: null },
                         {
@@ -515,6 +539,16 @@ const createAuthController = ({
                         }
                     );
                 }
+                logUserActivity(
+                    replayDetected ? 'auth.refresh.replay_detected' : 'auth.refresh.failed',
+                    {
+                        userSub: existing.userSub || null,
+                        sessionFamilyId: existing.sessionFamilyId,
+                        reason: existing.revocationReason || 'revoked',
+                        ip: request.ip || null
+                    },
+                    'warn'
+                );
                 clearRefreshCookies(response, request, config);
                 return response.status(401).json({
                     message: 'Refresh session has been revoked.'
@@ -623,12 +657,23 @@ const createAuthController = ({
             const token = issueApplicationJwt(userDoc.sub, config);
             const expiresAt = computeJwtExpiresAtIso(token);
 
+            logUserActivity('auth.refresh.success', {
+                userSub: userDoc.sub,
+                email: userDoc.email,
+                sessionFamilyId: existing.sessionFamilyId,
+                ip: request.ip || null
+            });
+
             return response.status(200).json({
                 token,
                 user: serializeAuthenticatedUser(userDoc),
                 expiresAt
             });
-        } catch (_error) {
+        } catch (error) {
+            logUserActivity('auth.refresh.failed', {
+                statusCode: 500,
+                reason: error?.message || 'refresh_error'
+            }, 'error');
             return response.status(500).json({
                 message: 'Unable to refresh authentication session.'
             });
@@ -638,11 +683,18 @@ const createAuthController = ({
     const logout = async (request, response) => {
         const config = getConfig();
         try {
+            let loggedUserSub = null;
+            let loggedUserEmail = null;
+            let loggedSessionFamilyId = null;
+
             const rawRefreshToken = extractRefreshTokenFromRequest(request);
             if (rawRefreshToken && (!isUsingRealMongo() || isDatabaseReady())) {
                 const tokenHash = hashRefreshToken(rawRefreshToken);
                 const existing = await effectiveRefreshModel.findOne({ tokenHash });
                 if (existing) {
+                    loggedUserSub = existing.userSub || null;
+                    loggedSessionFamilyId = existing.sessionFamilyId || null;
+
                     const now = new Date();
                     await effectiveRefreshModel.updateMany(
                         { sessionFamilyId: existing.sessionFamilyId, revokedAt: null },
@@ -653,15 +705,35 @@ const createAuthController = ({
                             }
                         }
                     );
+
+                    if (loggedUserSub) {
+                        try {
+                            const userDoc = await userModel.findOne({ sub: loggedUserSub });
+                            loggedUserEmail = userDoc?.email || null;
+                        } catch (_lookupErr) {
+                            loggedUserEmail = null;
+                        }
+                    }
                 }
             }
 
             clearRefreshCookies(response, request, config);
+            logUserActivity(
+                loggedUserSub ? 'auth.logout.success' : 'auth.logout.completed',
+                {
+                    userSub: loggedUserSub,
+                    email: loggedUserEmail,
+                    sessionFamilyId: loggedSessionFamilyId,
+                    hadActiveSession: Boolean(loggedUserSub),
+                    ip: request.ip || null
+                }
+            );
             return response.status(200).json({
                 message: 'Logged out successfully.'
             });
-        } catch (_error) {
+        } catch (error) {
             clearRefreshCookies(response, request, config);
+            logUserActivity('auth.logout.failed', { reason: error?.message || 'logout_error' }, 'error');
             return response.status(500).json({
                 message: 'Unable to complete logout.'
             });

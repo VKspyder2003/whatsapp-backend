@@ -7,6 +7,7 @@ const { cleanupUnreferencedGridFsFile } = require('./image-controller');
 const { emitToAuthenticatedUsers } = require('../utils/socket-emitter');
 const { extractFileIdentifierFromMessage, sanitizeMessageForUser } = require('../utils/message-utils');
 const { runAtomicConversationWork } = require('../utils/transaction-helper');
+const { logUserActivity } = require('../utils/logger');
 
 const isDuplicateKeyError = (error) =>
     error?.code === 11000 ||
@@ -101,6 +102,10 @@ const createConversationController = ({
 
         try {
             const savedConversation = await created.save();
+            logUserActivity('conversation.created', {
+                conversationId: String(savedConversation._id),
+                members: Array.isArray(savedConversation.members) ? savedConversation.members : [senderId, receiverId]
+            });
             res.status(200).json(savedConversation);
         } catch (error) {
             if (isDuplicateKeyError(error)) {
@@ -235,6 +240,7 @@ const createConversationController = ({
             }
 
             if (!Array.isArray(conversation.members) || !conversation.members.includes(callerSub)) {
+                logUserActivity('conversation.clear_denied', { callerSub, conversationId }, 'warn');
                 return res.status(403).json({ message: 'You are not authorized to clear this conversation.' });
             }
 
@@ -298,6 +304,13 @@ const createConversationController = ({
                         clearedAt: effectiveClearedAt
                     }
                 );
+
+                logUserActivity('conversation.cleared', {
+                    userSub: callerSub,
+                    conversationId: String(conversation._id),
+                    clearedAt: effectiveClearedAt,
+                    conversationDeleted: false
+                });
 
                 return res.status(200).json({
                     success: true,
@@ -418,6 +431,12 @@ const createConversationController = ({
                         clearedAt: effectiveClearedAt
                     }
                 );
+                logUserActivity('conversation.cleared', {
+                    userSub: callerSub,
+                    conversationId: String(conversation._id),
+                    clearedAt: effectiveClearedAt,
+                    conversationDeleted: false
+                });
                 return res.status(200).json({
                     success: true,
                     message: 'Conversation cleared successfully',
@@ -451,6 +470,12 @@ const createConversationController = ({
                         clearedAt: effectiveClearedAt
                     }
                 );
+                logUserActivity('conversation.cleared', {
+                    userSub: callerSub,
+                    conversationId: String(conversation._id),
+                    clearedAt: effectiveClearedAt,
+                    conversationDeleted: false
+                });
                 return res.status(200).json({
                     success: true,
                     message: 'Conversation cleared successfully',
@@ -487,6 +512,13 @@ const createConversationController = ({
                     reason: 'mutual-clear'
                 }
             );
+
+            logUserActivity('conversation.permanently_deleted', {
+                actorSub: callerSub,
+                conversationId: String(conversation._id),
+                members: outcome.members || uniqueMembers,
+                failedGridFsDeleteCount: failedGridFsDeletes.length
+            });
 
             return res.status(200).json({
                 success: true,
