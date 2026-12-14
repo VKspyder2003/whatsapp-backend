@@ -15,6 +15,8 @@ const { createRequireAuth } = require('../middleware/auth');
 const { createMessageController } = require('../controller/message-controller');
 const { createFileController } = require('../controller/image-controller');
 const { createConversationController } = require('../controller/conversation-controller');
+const User = require('../modal/User');
+const { getUser } = require('../controller/user-controller');
 
 const TEST_JWT_SECRET = 'logging-test-secret-key-at-least-32-chars';
 const TEST_GOOGLE_CLIENT_ID = 'logging-test-client.apps.googleusercontent.com';
@@ -499,5 +501,35 @@ describe('Server-side structured activity logging & redaction', () => {
 
         const allRawLogs = capturedLines.map((c) => c.raw).join('\n');
         assert.ok(!allRawLogs.includes('TOP SECRET PRIVATE MESSAGE BODY DO NOT LOG'), 'Private message text leaked into logs');
+    });
+
+    it('getUser returns 200 with user list and logs users.listed without ReferenceError', async () => {
+        const originalFind = User.find;
+        User.find = () => ({
+            sort: async () => [
+                { sub: 'sub-alice', name: 'Alice', email: 'alice@example.com' },
+                { sub: 'sub-bob', name: 'Bob', email: 'bob@example.com' }
+            ]
+        });
+
+        try {
+            const res = {
+                statusCode: 200,
+                status(code) { this.statusCode = code; return this; },
+                json(payload) { this.body = payload; return this; }
+            };
+            await getUser({ user: { sub: 'sub-alice' } }, res);
+
+            assert.equal(res.statusCode, 200);
+            assert.equal(res.body.length, 2);
+
+            const logs = parseCapturedJsonLogs();
+            const listedLog = logs.find((l) => l.data.event === 'users.listed');
+            assert.ok(listedLog, 'Expected users.listed log entry');
+            assert.equal(listedLog.data.actorSub, 'sub-alice');
+            assert.equal(listedLog.data.count, 2);
+        } finally {
+            User.find = originalFind;
+        }
     });
 });

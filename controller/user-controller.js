@@ -56,14 +56,13 @@ const addUser = async (req, res) => {
 const getUser = async (req, res) => {
     try {
         const user = await User.find({}).sort({ joinedAt: -1 });
-        logUserActivity('user.status.updated', {
-            userSub: user.sub,
-            email: user.email || null,
-            aboutLength: statusMessage.length
+        logUserActivity('users.listed', {
+            actorSub: req.user?.sub || null,
+            count: Array.isArray(user) ? user.length : 0
         });
         res.status(200).json(user);
     } catch (error) {
-        res.status(500).json(error);
+        res.status(500).json({ message: error?.message || 'Failed to load users.' });
     }
 }
 
