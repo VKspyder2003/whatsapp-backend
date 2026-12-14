@@ -197,6 +197,7 @@ describe('Step 1: CORS Origins in Development and Production', () => {
     it('evaluates CORS and trust proxy via applySecurityConfig() rather than stale import-time env', async () => {
         const { app, applySecurityConfig } = loadIndexWithStubbedUpload();
         process.env.NODE_ENV = 'production';
+        process.env.SERVER_URL = 'https://api.example.com';
         process.env.ALLOWED_ORIGINS = 'https://custom-prod.example.com';
         process.env.TRUST_PROXY = 'loopback';
 
